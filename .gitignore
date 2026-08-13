@@ -1,0 +1,52 @@
+# ---- data -------------------------------------------------------------
+# The Raindrop Clarity release (140 MB here, ~15 k images at full scale).
+# Never in the repo: it is redistributed by the challenge organisers, and a
+# training set does not belong in version control.
+# Leading slash = repo root ONLY.  Unanchored `data/` would also match
+# dgrnet/data/, which is source code (fixtures.py, raindrop_clarity.py,
+# transforms.py) -- silently untracking three modules.
+/Dataset/
+/data/
+
+# ---- run artefacts ----------------------------------------------------
+# Checkpoints, EMA shadows, optimizer state, the mask-scale cache and any
+# per-scene Stage-3 weights.  A single Stage-1 checkpoint is ~130 MB
+# (11 M params x 4 bytes x {weights, EMA, 2 x Adam moments}).
+/runs/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# ---- outputs ----------------------------------------------------------
+*.png
+*.jpg
+*.jpeg
+!docs/**/*.png
+results/
+submissions/
+
+# ---- python -----------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- environments -----------------------------------------------------
+.venv/
+venv/
+env/
+.conda/
+
+# ---- editors / OS -----------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

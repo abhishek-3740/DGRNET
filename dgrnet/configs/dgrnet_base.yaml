@@ -1,0 +1,73 @@
+# DGRNet base configuration.  See ARCHITECTURE_SPEC.md and IMPLEMENTATION_PLAN.md.
+seed: 42
+out: runs/dgrnet_base
+
+# ---- data -------------------------------------------------------------
+# Set use_fixtures: false and fill in `roots` once the real dataset is present.
+use_fixtures: false
+fixture_n: 64
+mask_scale_cache: runs/mask_scales.json
+workers: 0
+# Drop -> x~ (the only inference input) | Blur -> x0 | Clear -> b0.
+# Blur is load-bearing twice over and must never be replaced by Clear:
+#   * the Phi_M target is |Drop - Blur|, which isolates the DROPS.  |Drop - Clear|
+#     would light up the entire frame on raindrop-focused images, because there
+#     the whole background is defocused -- the mask would learn "everything".
+#   * the aux head is supervised by Blur, which is what forces the intermediate
+#     "drops removed, defocus not yet inverted" state (spec §0.3).
+# For background-focused samples Blur == Clear, so both uses degrade gracefully
+# with no special case -- the dataset supplies the distinction.
+roots:
+  - {name: night, path: Dataset/Night_RainDrop_Train, drop_dir: Drop, blur_dir: Blur, clear_dir: Clear}
+# - {name: day,   path: Dataset/Day_RainDrop_Train,   drop_dir: Drop, blur_dir: Blur, clear_dir: Clear}
+
+# ---- model (spec §1.2) ------------------------------------------------
+model:
+  width: 36
+  enc_blocks: [4, 4, 6]
+  latent_blocks: 8
+  dec_blocks: [6, 4, 4]
+  heads: [1, 2, 4, 8]
+  bins: 8                 # must be one of {4, 8, 16} -- see htb.py (i)
+  ffn_expansion: 2.6667
+  sft_placement: both     # 'enc' | 'dec' | 'both' | 'none'; resolved at B3
+  grounding_width: 16
+  crude_skip: true        # spec §1.2, stage 2 onward; ~7k params
+  use_checkpoint: true    # mandatory from curriculum phase 1b; the stage
+                          # entry points read THIS value (EngineConfig no
+                          # longer overrides it with a hard-coded default)
+
+# ---- loss (spec §2) ---------------------------------------------------
+loss:
+  w_char: 1.00
+  w_log:  0.05            # Laplacian-of-Gaussian, NOT raw Laplacian
+  w_ssim: 0.10
+  w_fft:  0.01            # norm='ortho' -> resolution-invariant; raise the
+                          # WEIGHT if it under-contributes, never the norm
+  w_lpips: 0.10
+  w_corr:  0.05
+  w_aux:   0.30
+  w_mask:  0.10
+  w_mask_late: 0.02
+  mask_decay_step: 30000
+  ramp_start: 30000       # perceptual terms ramp in late (PSNR is 70% of the gap)
+  ramp_end:   50000
+  use_lpips: false        # enable at Stage 2 only
+
+# ---- stages -----------------------------------------------------------
+steps: 10000              # stage 0
+ckpt_every: 5000
+stage0_ckpt: runs/dgrnet_base/stage0.pth
+stage1_ckpt: runs/dgrnet_base/stage1_final.pth
+init_from_ema: true
+
+# ---- inference (spec §3 stage 3) --------------------------------------
+inference:
+  tta: true
+  scales: [1.0, 0.8, 1.2]
+  reduce: median          # NOT mean -- mean over-blurs mixed focus states
+  tau_v: 0.01
+  adapt_steps: 300
+  adapt_lr: 1.0e-5
+  adapt_micro_batch: 1    # frames per forward during transductive fine-tune;
+                          # a whole scene in one call OOMs at 720x480

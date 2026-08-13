@@ -1,0 +1,16 @@
+# DGRNet -- Phase A verified against these versions on python 3.12.7
+torch>=2.4            # tested on 2.9.1 (CPU); needs torch.sort(stable=), torch.fft
+torchvision>=0.19
+numpy>=1.26
+pillow>=10.0
+pyyaml>=6.0
+# tqdm and einops are deliberately NOT here.  The plan (§0.1) earmarked einops
+# for DHSA's bin reshaping; the implementation uses plain reshape/permute and
+# needs neither, and nothing in the package imports tqdm.
+
+# Phase B / evaluation only
+lpips>=0.1.4          # AlexNet backbone, challenge LPIPS protocol
+# MS-SSIM is implemented in dgrnet/losses/terms.py -- pytorch_msssim NOT required.
+
+# optional, for tools/profile_mem.py FLOP counting on the GPU box
+# fvcore>=0.1.5

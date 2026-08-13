@@ -42,7 +42,7 @@ dist/
 venv/
 env/
 .conda/
-
+.claude/
 # ---- editors / OS -----------------------------------------------------
 .vscode/
 .idea/

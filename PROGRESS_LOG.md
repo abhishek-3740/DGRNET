@@ -610,6 +610,191 @@ right, not that the model is good.
 
 ---
 
+# Implementation phase CLOSED — 15 August 2026
+
+**Tier 1 complete. Repository frozen. Strictly blocked on GPU provisioning.**
+
+Full ladder at freeze: **14/14 suites, 398 individual checks, 0 failures.**
+
+```
+[PASS]  V6      losses                     [PASS]  V16      norm option + validate
+[PASS]  V5      mask + transforms          [PASS]  V17      vs Histoformer/NAFNet
+[PASS]  A5/V12/V14  histogram transformer  [PASS]  V18      resume after interrupt
+[PASS]  A6/V3/V13   SFT + gate             [PASS]  spec §8  safety checklist (14/14)
+[PASS]  V1/V2/V4    full model             [PASS]  real data   micro-verification
+[PASS]  V7/V8/V9    training engine        [PASS]  Phase B     logic dry-runs
+[PASS]  A10/V10     metrics + TTA
+```
+
+**Model: 10,132,701 params.** Encoder/latent blocks verified numerically identical
+to published Histoformer, decoder blocks to NAFNet, by weight-copy and tensor diff.
+
+| | |
+|---|---|
+| Architecture (Phase A) | complete; V1–V18 green |
+| Training scripts (Phase B) | complete; CPU dry-run on real data |
+| Blocks vs upstream | verified numerically (V17) |
+| Gate 0 | **implemented and enforced** |
+| Gate 1 / 2 | measurable — validation pass wired, EMA, scene-split |
+| Resume | implemented and verified (V18) |
+| Inference | `infer/predict_cli.py`, verified on non-multiple-of-32 input |
+| Handoff docs | `TRAINING_GUIDE.md`, `LLM_TRAINING_BRIEF.md`, laptop config |
+| **Blocker** | **GPU. Nothing here is waiting on more code.** |
+
+### What is certified, and what is not
+
+Certified: every code path executes correctly — shapes, dtypes, the fp32 stable
+sort, SFT alignment, divisibility, finite losses, live gradients, EMA cadence, LR
+schedules, checkpoint round-trips, resume-after-interrupt, scene grouping, median
+fusion, transductive adaptation, the challenge metrics, the mask-IoU gate, and
+the inference CLI — on real data, through the production functions. Plus: the
+encoder and decoder blocks match their published references numerically.
+
+**Not certified: accuracy.** No number in this repository is evidence that DGRNet
+restores raindrop images well. The 200-step CPU run (23.53 → 23.66 dB on one
+held-out scene) demonstrates that training works, not that it works *well*. The
+only real evidence is Gate 1, and it does not exist yet.
+
+### First actions when a GPU is provisioned
+
+1. `python -m dgrnet.tools.profile_mem --device cuda` — **before any long job.**
+   VRAM has never been measured; every batch-size recommendation in the laptop
+   config is estimated. Measure FLOPs here too (the old ~13–14 G estimate was
+   withdrawn, not replaced).
+2. `python -m dgrnet.tools.measure_mask_floor --config <cfg>` — **before Stage 0.**
+   `MASK_FLOOR = 0.25` is confirmed inert on the night raindrop-focused split
+   only; day and background-focused data remain unmeasured (carry-over #1).
+3. Stage 0 → Gate 0 fires automatically.
+4. Stage 1 → **Gate 1 (≥ 26.5 dB) is the decision point** for the remaining ~8
+   days of compute. Decide the tolerance *before* seeing the number.
+
+Then, in order: B3 sweeps (`sft_placement`, `norm`, `ffn_full_width`,
+`grounding_lr_scale`) · B4 ablations (crude skip, aux head, gate, FFT weight) ·
+Stage 2 with `use_lpips: true` · Stage 3 scene TTA.
+
+### Still open, recorded so it is not forgotten
+
+- Gate 1's 26.5 dB threshold is **inferred, not derived**, and is certainly wrong
+  for a Day-only laptop run at ⅛ the steps.
+- FLOPs never measured.
+- `MASK_FLOOR` unvalidated on Day / background-focused data.
+- Day + Night combined training — the real recipe — never run. The four-category
+  balanced sampler and the `x0 == b0` aux-head branch are unexercised on real data.
+- Stage 3 scene grouping unverified on the released *test* split.
+- No submission packaging.
+- **The MSDT baseline validation number is still unknown.** That run reached ~48
+  epochs and its logs captured no `VAL` line. Until it is recovered from that
+  machine, "DGRNet improves on what we had" is unevidenced.
+
+---
+
+# Tier 1 prep — Gate 0, inference CLI, mask floor — 15 August 2026
+
+Three gaps that blocked handing this repository to someone else to train.
+
+### 1. Gate 0 now exists and is enforced
+
+Spec §3 gates Stage 0 on mask IoU ≥ 0.55. **Nothing measured it.** `stage0.pth`
+was written unconditionally, and Stage 1 then conditioned *every encoder level*
+on that mask through SFT — so a Φ_M that learned nothing would have been injected
+into the backbone's most fragile phase, surfacing only as a disappointing Gate 1
+days later.
+
+- `eval/metrics.py::mask_iou_counts` / `mask_iou` — returns per-image
+  intersection/union counts, so the caller aggregates correctly. Averaging
+  per-image IoU ≠ `Σinter / Σunion`, and the gap is large here: a frame with
+  almost no drops has a tiny union, so one noisy pixel swings its IoU and then
+  carries the same weight as a frame full of drops. **The gate reads the
+  aggregate**; the per-image mean and worst frame are reported alongside because
+  a healthy aggregate can hide a few frames at ~0.
+- `train/engine.py::validate_mask` — evaluates the **EMA shadow**, because
+  `init_from_ema: true` means the shadow is the mask Stage 1 actually consumes.
+  Uses the `grounding_only` fast path.
+- `train_stage0` evaluates before saving. On failure the weights go to
+  `stage0_FAILED_GATE.pth` and `stage0.pth` is **not** written, so the pipeline
+  stops instead of continuing on a bad mask — while never destroying hours of
+  laptop compute to enforce a gate. `gate0_strict: false` overrides knowingly.
+- `tools/eval_gate0.py` — re-evaluate any checkpoint later. `--sweep` reports IoU
+  across binarisation thresholds, which separates *"Φ_M never learned"* from
+  *"Φ_M learned but is mis-calibrated"* — very different problems, and the second
+  is much easier to fix. Exit code gates a shell pipeline.
+
+Verified end to end: a 2-step Stage 0 scores **IoU 0.0051**, the gate fires, and
+`stage0.pth` is correctly withheld.
+
+### 2. Inference CLI — the first way to actually use a trained model
+
+`dgrnet/infer/predict()` existed as a function over tensors; there was **no way to
+turn a checkpoint into a viewable image**. A finished four-day training run
+produced a `.pth` and nothing else.
+
+`dgrnet/infer/predict_cli.py` — loads a checkpoint (Engine format or bare state
+dict, EMA by default), globs a directory, writes restored PNGs. Padding to 32 and
+unpadding are internal, so **the file out is the size of the file in**. `--tta`
+for the 8-fold geometric + multi-scale median ensemble, `--save-mask` to see what
+Φ_M predicts, `--live` for raw weights.
+
+Tested in `test_phase_b_logic.py` §5 on a deliberately awkward **101×70** input
+(not a multiple of 32): exits 0, output is 101×70, readable RGB PNG, non-degenerate
+pixels, mask written, TTA path exercised separately, and a bad input path exits 1
+without a traceback.
+
+### 3. `MASK_FLOOR` measurement automated for real data
+
+`tools/measure_mask_floor.py` took no arguments and only ran on fixtures. It now
+accepts `--data <dir>` or `--config <yaml>`.
+
+The real-data path deliberately does **not** hand-label crops as drop-free —
+that would be circular, since the label is the thing being derived. It samples
+random crops, takes each crop's `max |x̃ − x0|`, and looks for the largest
+*multiplicative* gap in the distribution (multiplicative because these span
+orders of magnitude; an absolute rule just finds the biggest number).
+
+**Measured on `Night_RainDrop_Train`, 720 crops of 128 px from 60 images:**
+
+```
+p1 1.1451   p25 2.2941   p50 2.4275   p75 2.5765   p99 2.7961
+min 0.7137                                          max 2.8824
+largest multiplicative gap: 1.1882 -> 1.3176  (1.11x)
+```
+
+No bimodal gap — and the tool now distinguishes the two causes rather than
+reporting both as alarming. Here it is **benign**: the quietest crop is 0.7137,
+**2.9× above** `MASK_FLOOR = 0.25`, so every crop on this split contains drops,
+there is no noise cluster to separate, and the floor is inert (0.0 % of crops
+below it). It cannot amplify anything. The alarming branch fires only when the
+distribution straddles or sits below the floor.
+
+**Day data is not on this machine, so the Day measurement is still open** —
+carry-over #1 remains open for the day and background-focused splits. The command
+is now one line and must be run before Stage 0 on the GPU box:
+
+```bash
+python -m dgrnet.tools.measure_mask_floor --config dgrnet/configs/dgrnet_laptop_day.yaml
+```
+
+### Also in this pass
+
+- **Resume** (`test_v18_resume.py`, 14 checks). `{tag}_latest.pth` was written
+  every `ckpt_every` steps and **never read back** — every interruption threw the
+  whole run away. Now restores model, optimizer, EMA, scaler, step, curriculum
+  phase, LR position and best score; `Ctrl+C` saves before exiting. `best` rides
+  in the checkpoint, or the first post-resume validation would overwrite
+  `_best.pth` with a worse model.
+- **Curriculum and AMP dtype from YAML** (`stage1_curriculum`, `stage2_curriculum`,
+  `amp`, `amp_dtype`) — the operator must never edit `engine.py`. `amp_dtype`
+  matters concretely: bf16 is emulated and *slower than fp32* on RTX 20-series
+  and GTX cards.
+- **Empty-dataset guard.** A wrong `roots:` path surfaced as a bare
+  `StopIteration` from inside the training loop — unreadable, and it looks like a
+  code bug rather than a config mistake. Now a clear message pointing at
+  `TRAINING_GUIDE.md` §6.
+- **`TRAINING_GUIDE.md`** (operator, assumes nothing) and
+  **`LLM_TRAINING_BRIEF.md`** (for an assistant helping them), plus
+  `configs/dgrnet_laptop_day.yaml` — Day split, 25 k steps to 192 px, 6–8 GB.
+
+---
+
 # V17 — verified against the real Histoformer / NAFNet repos, 14 August 2026
 
 `tests/test_v17_reference_equivalence.py` loads the upstream clones, copies

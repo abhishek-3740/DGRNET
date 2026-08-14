@@ -68,8 +68,20 @@ loss:
   use_lpips: false        # Stage 2 only; costs VRAM and time
 
 # ---- Stage 0: grounding warm-up ---------------------------------------
-steps: 2000               # <-- TUNE  (base config uses 10000)
+steps: 2000               # <-- TUNE  (base config uses 10000). Raise to 5000 if
+                          # Gate 0 fails -- that is the most common cause.
 micro_batch: 4            # <-- TUNE  Stage 0 only trains the tiny Phi_M branch
+
+# Gate 0 (spec §3): Stage 0 measures mask IoU on the held-out scenes and REFUSES
+# to write stage0.pth if it fails, so Stage 1 cannot train on a mask that never
+# learned anything. Weights are still preserved in stage0_FAILED_GATE.pth.
+# Re-check any time:  python -m dgrnet.tools.eval_gate0 --config <this file> --sweep
+gate0_threshold: 0.55     # <-- TUNE  the pass mark
+gate0_mask_threshold: 0.5 # value at which the soft masks are binarised. Do NOT
+                          # move this to make the gate pass -- the SFT path
+                          # assumes 0.5.
+gate0_strict: true        # false = train anyway on a failed mask. Only with the
+                          # project owner's explicit agreement.
 
 # ---- Stage 1 curriculum -----------------------------------------------
 # until_step is CUMULATIVE. patch must be a multiple of 32.

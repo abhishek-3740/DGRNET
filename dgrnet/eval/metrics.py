@@ -88,6 +88,37 @@ class LPIPSMetric:
         return float(d.mean())
 
 
+def mask_iou_counts(pred: torch.Tensor, target: torch.Tensor,
+                    threshold: float = 0.5):
+    """Intersection and union COUNTS for a soft mask pair, thresholded.
+
+    Returns raw counts rather than a ratio so a caller can aggregate correctly
+    over a dataset.  Averaging per-image IoU is not the same number as
+    (sum intersection / sum union), and on this data the difference is large:
+    a frame with almost no drops has a tiny union, so one noisy pixel swings its
+    per-image IoU wildly and then gets the same weight as a frame full of drops.
+    Gate 0 is read off the aggregate; the per-image mean is reported alongside
+    because it is the one that exposes a few catastrophic frames hiding inside a
+    healthy average.
+
+    Empty-union frames (no drops predicted, none present) are counted as a
+    correct agreement by the caller, not silently dropped.
+    """
+    p = (pred >= threshold)
+    t = (target >= threshold)
+    inter = (p & t).flatten(1).sum(1)
+    union = (p | t).flatten(1).sum(1)
+    return inter, union
+
+
+def mask_iou(pred: torch.Tensor, target: torch.Tensor,
+             threshold: float = 0.5) -> float:
+    """Aggregate IoU over the batch.  Union of 0 (nothing anywhere) -> 1.0."""
+    inter, union = mask_iou_counts(pred, target, threshold)
+    i, u = float(inter.sum()), float(union.sum())
+    return 1.0 if u == 0 else i / u
+
+
 def challenge_score(psnr: float, ssim: float, lpips: float) -> float:
     """The fitted formula.  See module docstring."""
     return psnr + 10.0 * ssim - 5.0 * lpips

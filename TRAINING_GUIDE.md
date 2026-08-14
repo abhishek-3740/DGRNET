@@ -307,6 +307,19 @@ stage1_curriculum:
 
 This trains a small part of the model first. It must finish before step B.
 
+**First, one quick check (2 minutes).** This confirms the raindrop labels in your
+copy of the dataset are usable:
+
+```
+python -m dgrnet.tools.measure_mask_floor --config dgrnet/configs/dgrnet_laptop_day.yaml
+```
+
+Read the last few lines. **`BENIGN` or `RECOMMENDED MASK_FLOOR` = fine, carry on.**
+If it says **`NOT BENIGN`**, stop and report it — it usually means the `Blur`
+folder isn't the right images, and training would waste days.
+
+Now the warm-up itself:
+
 ```
 python -m dgrnet.train.stage1_pretrain --stage 0 --config dgrnet/configs/dgrnet_laptop_day.yaml
 ```
@@ -322,13 +335,35 @@ Then it prints a line every 100 steps:
 [stage0] 200/2000 mask=1.6803
 ```
 
-**Did it work?** When it finishes, check the file exists:
+**Did it work?** At the end it prints a box like this:
 
 ```
-python -c "import os; print('stage0.pth exists:', os.path.exists('runs/day_laptop/stage0.pth'))"
+==================================================================
+[stage0] GATE 0 -- mask IoU (EMA weights, threshold 0.5)
+  aggregate IoU : 0.6431   (gate: >= 0.55)
+  per-image mean: 0.6180   worst frame: 0.3902
+  frames        : 96  (0 with no drops in either)
+  RESULT        : PASS
+==================================================================
 ```
 
-Must print `True`.
+**`RESULT: PASS`** — good, go to step B.
+
+**`RESULT: FAIL`** — it stops on purpose and does **not** create the file step B
+needs, so you cannot accidentally waste days training on top of a bad start. Your
+work is safe in `stage0_FAILED_GATE.pth`. Try this, in order:
+
+1. Open the config, raise `steps:` from `2000` to `5000`, and run step A again.
+2. If it still fails, re-run the dataset check from
+   [step 6](#6-put-the-dataset-in-the-right-place) — a wrong `Blur` folder is the
+   usual cause.
+3. Still failing? Report the whole box. Do not continue to step B.
+
+You can re-check the score at any time without retraining:
+
+```
+python -m dgrnet.tools.eval_gate0 --config dgrnet/configs/dgrnet_laptop_day.yaml --sweep
+```
 
 ---
 
@@ -429,6 +464,21 @@ Step B ends on its own at step 25000 and prints:
 ```
 
 Write down that line. **The trained model is `runs/day_laptop/stage1_best.pth`.**
+
+### See what it actually does
+
+Put a few raindrop photos in a folder called `my_photos`, then:
+
+```
+python -m dgrnet.infer.predict_cli --weights runs/day_laptop/stage1_best.pth --input my_photos --output restored --save-mask
+```
+
+The cleaned-up images appear in `restored/`. The `_mask.png` files show where the
+model thinks the raindrops are — white = raindrop. Look at a few; it's the
+quickest way to tell whether training worked.
+
+Add `--tta` for the best possible quality. It is about 9× slower per image, so
+use it on a handful, not the whole folder.
 
 Then check whether it's good enough to continue to the optional second phase:
 

@@ -59,6 +59,10 @@ def base_cfg(**kw):
         # at one frame.  `val_lpips` off for the same reason: the AlexNet
         # download is not what this suite is testing.
         "val_every": 2, "val_max_batches": 1, "val_lpips": False,
+        # Gate 0 is real and enforced (see the dedicated section below), but a
+        # 2-step Stage 0 scores IoU ~0.005 and would abort every dry run here.
+        # The gate itself is tested explicitly rather than by letting it fire.
+        "gate0_strict": False,
     }
     cfg.update(kw)
     return cfg
@@ -102,6 +106,56 @@ frozen = [n for n, p in eng0.model.named_parameters()
 check("Stage 0 moved Phi_M's weights", len(moved) > 0, f"{len(moved)} grounding tensors changed")
 check("Stage 0 left the ENTIRE backbone bit-identical (frozen, as specced)",
       not frozen, f"{len(frozen)} backbone tensors drifted")
+
+# =========================================================================
+# 0b. GATE 0 -- mask IoU.  Before this existed, stage0.pth was written
+#     unconditionally and Stage 1 conditioned every encoder level on a mask
+#     nobody had measured.
+# =========================================================================
+print("\n--- 0b. Gate 0: mask IoU is measured and ENFORCED ---")
+from dgrnet.eval.metrics import mask_iou, mask_iou_counts  # noqa: E402
+from dgrnet.train.engine import validate_mask  # noqa: E402
+
+# the metric itself, on cases with known answers
+ones, zeros = torch.ones(2, 1, 8, 8), torch.zeros(2, 1, 8, 8)
+check("IoU(identical) == 1", mask_iou(ones, ones) == 1.0)
+check("IoU(disjoint) == 0", mask_iou(ones, zeros) == 0.0)
+check("IoU(both empty) == 1 (agreement, not a divide-by-zero)",
+      mask_iou(zeros, zeros) == 1.0)
+half = torch.zeros(1, 1, 4, 4); half[..., :2, :] = 1.0
+q = torch.zeros(1, 1, 4, 4); q[..., :1, :] = 1.0
+check("IoU(half, quarter) == 0.5", abs(mask_iou(half, q) - 0.5) < 1e-9,
+      f"{mask_iou(half, q):.4f}")
+_i, _u = mask_iou_counts(half, q)
+check("counts are per-image, so a caller can aggregate correctly",
+      _i.shape == (1,) and _u.shape == (1,), f"{tuple(_i.shape)}")
+
+# the loop, on real data
+_g0 = validate_mask(eng0.ema.shadow, build_val_loader(base_cfg()), "cpu",
+                    max_batches=2)
+check("validate_mask returns all keys",
+      set(_g0) == {"iou", "iou_per_image", "iou_min", "n", "empty"},
+      str(sorted(_g0)))
+check("Gate-0 IoU is a real number in [0, 1]", 0.0 <= _g0["iou"] <= 1.0,
+      f"iou={_g0['iou']:.4f} on {_g0['n']} frames")
+check("an untrained Phi_M scores near zero, as it must",
+      _g0["iou"] < 0.55, f"{_g0['iou']:.4f} -- correctly below the 0.55 gate")
+
+# and the enforcement: strict mode must refuse to write stage0.pth
+_strict_out = tempfile.mkdtemp(prefix="dgrnet_gate0_")
+try:
+    set_seed(0)
+    train_stage0(base_cfg(steps=1, micro_batch=1, out=_strict_out,
+                          gate0_strict=True), "cpu")
+    check("strict Gate 0 raises when it fails", False, "no raise")
+except RuntimeError as e:
+    check("strict Gate 0 raises when it fails", "Gate 0 FAILED" in str(e))
+    check("strict Gate 0 does NOT write stage0.pth",
+          not os.path.exists(os.path.join(_strict_out, "stage0.pth")))
+    check("strict Gate 0 still preserves the weights (no lost compute)",
+          os.path.exists(os.path.join(_strict_out, "stage0_FAILED_GATE.pth")))
+finally:
+    shutil.rmtree(_strict_out, ignore_errors=True)
 
 # =========================================================================
 # 1. Stage 1 -- curriculum, LR schedule, EMA cadence
@@ -369,6 +423,77 @@ check("reports the RSS fallback, not a fake VRAM number",
       rows[0]["measure"] == "rss", f"measure = {rows[0]['measure']}")
 check("peak RSS is a positive, plausible number", rows[0]["peak_gb"] > 0,
       f"{rows[0]['peak_gb']:.3f} GB")
+
+# =========================================================================
+# 5. INFERENCE CLI -- the only path that turns a checkpoint into an image.
+#    Until this existed, a finished training run produced a .pth and no way to
+#    look at it.
+# =========================================================================
+print("\n--- 5. inference CLI: checkpoint -> restored PNG ---")
+import subprocess  # noqa: E402
+
+from PIL import Image  # noqa: E402
+
+CLI_IN = tempfile.mkdtemp(prefix="dgrnet_cli_in_")
+CLI_OUT = tempfile.mkdtemp(prefix="dgrnet_cli_out_")
+try:
+    # a Stage-0 checkpoint is a full DGRNet, so it is a valid CLI input even
+    # though its outputs are untrained noise -- which is exactly what we want to
+    # exercise here: the plumbing, not the quality.
+    ckpt = os.path.join(OUT, "stage0.pth")
+    check("a Stage-0 checkpoint exists to feed the CLI", os.path.exists(ckpt))
+
+    # deliberately NOT a multiple of 32, to exercise pad -> unpad
+    src = os.path.join(CLI_IN, "frame_0001.png")
+    Image.fromarray((torch.rand(70, 101, 3).numpy() * 255).astype("uint8")).save(src)
+
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONPATH=ROOT)
+    r = subprocess.run(
+        [sys.executable, "-m", "dgrnet.infer.predict_cli",
+         "--weights", ckpt, "--input", CLI_IN, "--output", CLI_OUT,
+         "--device", "cpu", "--save-mask"],
+        cwd=ROOT, env=env, capture_output=True, text=True)
+    check("CLI exits 0", r.returncode == 0,
+          (r.stderr or r.stdout)[-300:] if r.returncode else "")
+
+    dst = os.path.join(CLI_OUT, "frame_0001.png")
+    check("CLI wrote the restored image", os.path.exists(dst))
+    if os.path.exists(dst):
+        im = Image.open(dst)
+        check("output is the ORIGINAL size, not the padded size (101x70)",
+              im.size == (101, 70), f"got {im.size}")
+        check("output is a readable RGB PNG",
+              im.mode == "RGB" and im.format == "PNG", f"{im.mode}/{im.format}")
+        arr = torch.from_numpy(__import__("numpy").asarray(im).copy())
+        check("output is not all-black / all-white (a real forward ran)",
+              0 < float(arr.float().mean()) < 255, f"mean={float(arr.float().mean()):.1f}")
+    check("--save-mask wrote the drop map",
+          os.path.exists(os.path.join(CLI_OUT, "frame_0001_mask.png")))
+
+    # TTA path is a different code route (8-fold + rescale + median); a bug there
+    # would never show in the plain path.
+    r2 = subprocess.run(
+        [sys.executable, "-m", "dgrnet.infer.predict_cli",
+         "--weights", ckpt, "--input", src, "--output", CLI_OUT,
+         "--device", "cpu", "--tta", "--scales", "1.0", "--ext", ".png"],
+        cwd=ROOT, env=env, capture_output=True, text=True)
+    check("CLI --tta exits 0", r2.returncode == 0,
+          (r2.stderr or r2.stdout)[-300:] if r2.returncode else "")
+    check("CLI --tta still returns the original size",
+          Image.open(dst).size == (101, 70), f"{Image.open(dst).size}")
+
+    # a wrong path must say so, not traceback
+    r3 = subprocess.run(
+        [sys.executable, "-m", "dgrnet.infer.predict_cli",
+         "--weights", ckpt, "--input", os.path.join(CLI_IN, "nope"),
+         "--output", CLI_OUT, "--device", "cpu"],
+        cwd=ROOT, env=env, capture_output=True, text=True)
+    check("CLI fails cleanly on an empty input dir (exit 1, no traceback)",
+          r3.returncode == 1 and "Traceback" not in r3.stderr,
+          (r3.stdout or r3.stderr).strip().splitlines()[-1][:80] if (r3.stdout or r3.stderr) else "")
+finally:
+    shutil.rmtree(CLI_IN, ignore_errors=True)
+    shutil.rmtree(CLI_OUT, ignore_errors=True)
 
 # =========================================================================
 print("\n--- cleanup ---")

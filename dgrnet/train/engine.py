@@ -64,6 +64,64 @@ def validate(model: nn.Module, loader, device, lpips_metric=None,
     return out
 
 
+@torch.no_grad()
+def validate_mask(model: nn.Module, loader, device, threshold: float = 0.5,
+                  max_batches: Optional[int] = None) -> Dict[str, float]:
+    """Gate 0 (spec §3): mask IoU of Phi_M on the held-out split.
+
+    Returns dict(iou, iou_per_image, n, empty).  `iou` is the AGGREGATE
+    (sum intersection / sum union) and is the number the gate is read off;
+    `iou_per_image` is the mean of per-frame IoUs and is reported because a
+    healthy aggregate can hide a handful of frames at ~0.
+
+    PASS THE EMA SHADOW.  Stage 1 initialises from `sd["ema"]["shadow"]`
+    (`init_from_ema: true`), so the shadow is the mask Stage 1 actually consumes.
+    Gating the live weights measures a model that is then thrown away.
+
+    Uses the model's `grounding_only` fast path when available: Phi_M does not
+    depend on the backbone, so running 22 HTBs + 14 NAFBlocks per frame here buys
+    nothing but wall-clock.
+    """
+    from ..eval.metrics import mask_iou_counts
+
+    was_training = model.training
+    prev_go = getattr(model, "grounding_only", None)
+    model.eval()
+    if prev_go is not None:
+        model.grounding_only = True
+
+    inter_sum = union_sum = 0.0
+    per_image, n, empty = [], 0, 0
+    try:
+        for i, batch in enumerate(loader):
+            if max_batches is not None and i >= max_batches:
+                break
+            pred = model(batch["x_tilde"].to(device))["mask"].float()
+            tgt = batch["mask"].to(device).float()
+            inter, union = mask_iou_counts(pred, tgt, threshold)
+            inter_sum += float(inter.sum())
+            union_sum += float(union.sum())
+            for a, b in zip(inter.tolist(), union.tolist()):
+                if b == 0:
+                    empty += 1
+                    per_image.append(1.0)      # nothing predicted, nothing there
+                else:
+                    per_image.append(a / b)
+            n += pred.shape[0]
+    finally:
+        model.train(was_training)
+        if prev_go is not None:
+            model.grounding_only = prev_go
+
+    return {
+        "iou": 1.0 if union_sum == 0 else inter_sum / union_sum,
+        "iou_per_image": sum(per_image) / len(per_image) if per_image else 0.0,
+        "iou_min": min(per_image) if per_image else 0.0,
+        "n": n,
+        "empty": empty,
+    }
+
+
 def set_seed(seed: int = 42):
     random.seed(seed)
     np.random.seed(seed)

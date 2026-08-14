@@ -60,6 +60,27 @@ python -m dgrnet.train.stage1_pretrain --stage 1 --config dgrnet/configs/dgrnet_
 python -m dgrnet.train.stage1_pretrain --stage 2 --config dgrnet/configs/dgrnet_laptop_day.yaml
 ```
 
+**Before Stage 0**, always:
+
+```bash
+python -m dgrnet.tools.measure_mask_floor --config dgrnet/configs/dgrnet_laptop_day.yaml
+```
+
+`BENIGN` / `RECOMMENDED MASK_FLOOR` = proceed. `NOT BENIGN` = the mask target is
+not separable on this data; almost always `Blur/` is a copy of `Clear/`. Stop.
+
+**After training**, to actually use the model:
+
+```bash
+python -m dgrnet.infer.predict_cli --weights runs/day_laptop/stage1_best.pth \
+    --input <folder of images> --output restored --save-mask
+```
+
+Padding is internal; output size == input size. `--tta` = 8-fold + multi-scale
+median, ~9x slower, for scoring not for looking. `--live` uses raw weights instead
+of EMA. `--save-mask` writes the predicted drop map, which is the fastest visual
+check that training worked.
+
 Diagnostics:
 
 ```bash
@@ -67,6 +88,7 @@ python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_
 python -m dgrnet.tools.count_params          # must print 10,132,701
 python -m dgrnet.tools.safety_checks         # must print 14/14
 python -m dgrnet.tools.profile_mem --device cuda   # peak VRAM per phase
+python -m dgrnet.tools.eval_gate0 --config <cfg> --sweep   # re-check Gate 0
 ```
 
 ---
@@ -193,9 +215,28 @@ https://drive.google.com/file/d/1TW8xanl0FzkTjyoxtxeM22nkioppGJ6S/view?usp=shari
 
 | Stage | Gate | Source |
 |---|---|---|
-| 0 | mask IoU ≥ 0.55 | **not implemented — cannot be measured. Do not claim it passed.** |
+| 0 | mask IoU ≥ 0.55 | **enforced automatically** at the end of Stage 0; re-checkable with `tools/eval_gate0.py` |
 | 1 | **PSNR ≥ 26.5 dB**, EMA, no TTA | the `VAL` lines |
 | 2 | PSNR ≥ 27.3 dB, LPIPS ≤ 0.30 | the `VAL` lines |
+
+### If Gate 0 fails
+
+Stage 0 raises and deliberately does **not** write `stage0.pth`, so Stage 1 cannot
+run on an unlearned mask. The weights are preserved in `stage0_FAILED_GATE.pth` —
+nothing is lost. In order of likelihood:
+
+1. **Too few steps** — raise `steps:` (2000 → 5000) and re-run.
+2. **Wrong `MASK_FLOOR` for this data** — run `measure_mask_floor` (above).
+3. **`Blur/` is a copy of `Clear/`** — then the mask target is the whole frame and
+   Φ_M cannot learn it. Check the dataset.
+
+Run `eval_gate0 --sweep` before concluding it failed: if IoU clears the bar at a
+different binarisation threshold, Φ_M **did** learn the drops and is merely
+mis-calibrated — a much easier problem. **Do not just lower the gate**; the 0.5
+binarisation is what the SFT conditioning path assumes.
+
+`gate0_strict: false` overrides the gate. Only suggest it if the project owner
+explicitly accepts training on an unvalidated mask.
 
 ### Set expectations honestly, early
 

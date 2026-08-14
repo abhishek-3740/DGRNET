@@ -89,6 +89,12 @@ python tests/run_all.py                          # full verification ladder (11 
 python -m dgrnet.tools.count_params              # parameter budget
 python -m dgrnet.tools.safety_checks             # spec §8 numerical-safety checklist
 python -m dgrnet.tools.profile_mem --device cuda # peak VRAM per curriculum phase
+python -m dgrnet.tools.measure_mask_floor --config <cfg>   # RUN BEFORE STAGE 0
+python -m dgrnet.tools.eval_gate0 --config <cfg> --sweep   # re-check Gate 0
+
+# use a trained model
+python -m dgrnet.infer.predict_cli --weights runs/<x>/stage1_best.pth \
+    --input <folder> --output restored --save-mask [--tta]
 
 python -m dgrnet.train.stage1_pretrain --stage 0 # grounding warm-up   ~10 k it.
 python -m dgrnet.train.stage1_pretrain --stage 1 # pre-training       200 k it.
@@ -99,7 +105,7 @@ Training gates — do not skip them:
 
 | Stage | Gate | Measured by |
 |---|---|---|
-| 0 — grounding warm-up | mask IoU ≥ 0.55 | *not yet implemented* |
+| 0 — grounding warm-up | mask IoU ≥ 0.55 | enforced at the end of Stage 0; `tools/eval_gate0.py` |
 | 1 — pre-training, 128→192→256 px | **PSNR ≥ 26.5 dB** (EMA, no TTA) | `val_every` pass |
 | 2 — fine-tuning @ 384 px | PSNR ≥ 27.3 dB, LPIPS ≤ 0.30 | `val_every` pass |
 | 3 — scene-level TTA | ≥ +0.8 score | `infer/stage3_scene.py` |
@@ -126,9 +132,11 @@ dgrnet/
 ├── data/        raindrop_clarity.py · transforms.py · fixtures.py
 ├── losses/      terms.py · composite.py
 ├── train/       engine.py · stage{0,1,2}*.py
-├── infer/       ensemble.py · stage3_scene.py
-├── eval/        metrics.py     Score = PSNR + 10·SSIM − 5·LPIPS
+├── infer/       predict_cli.py (checkpoint + folder → restored PNGs)
+│                · ensemble.py · stage3_scene.py
+├── eval/        metrics.py     Score = PSNR + 10·SSIM − 5·LPIPS · mask_iou
 ├── tools/       count_params · safety_checks · profile_mem · measure_mask_floor
+│                · eval_gate0 (re-run the mask-IoU gate on any checkpoint)
 └── configs/     dgrnet_base.yaml
 tests/           V1–V17 ladder + real-data micro-verification + Phase B dry-runs
                  V17 = weight-copy equivalence vs the upstream Histoformer /

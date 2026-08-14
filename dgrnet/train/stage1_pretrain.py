@@ -25,7 +25,7 @@ from ..losses.composite import DGRLoss
 from ..models.dgrnet import DGRNet
 from .engine import (STAGE1_CURRICULUM, STAGE2_CURRICULUM, CurriculumPhase,
                      Engine, EngineConfig,
-                     phase_for_step, set_seed, validate)
+                     phase_for_step, set_seed, validate, validate_mask)
 
 
 def build_dataset(cfg, patch: int, train: bool = True):
@@ -149,12 +149,63 @@ def train_stage0(cfg, device="cuda"):
 
     dl = loader_for(build_dataset(cfg, 128), cfg.get("micro_batch", 16),
                     cfg.get("workers", 0))
+    val_dl = build_val_loader(cfg, cfg.get("workers", 0))     # Gate 0 reads this
     steps = cfg.get("steps", 10_000)
     it = iter(dl)
 
     def finish():
+        """Evaluate Gate 0, then save -- in that order.
+
+        Spec §3 gates Stage 0 on mask IoU >= 0.55.  Until now nothing measured
+        it, so `stage0.pth` was written unconditionally and Stage 1 conditioned
+        every encoder level on a mask that might be worthless -- a failure that
+        would only surface as a disappointing Gate 1 days later.
+
+        On failure the weights are still written, to `stage0_FAILED_GATE.pth`.
+        Deleting hours of laptop compute to enforce a gate would be its own bug;
+        what matters is that the file Stage 1 looks for is not created, so the
+        pipeline stops instead of silently continuing on a bad mask.
+        """
         model.grounding_only = False      # the saved model is a full DGRNet
-        torch.save(eng.state_dict(), os.path.join(out_dir, "stage0.pth"))
+        thr = float(cfg.get("gate0_threshold", 0.55))
+        strict = bool(cfg.get("gate0_strict", True))
+        dst = os.path.join(out_dir, "stage0.pth")
+
+        if val_dl is None:
+            print("[stage0] no validation split -- Gate 0 NOT EVALUATED")
+            torch.save(eng.state_dict(), dst)
+            return
+
+        m = validate_mask(eng.ema.shadow, val_dl, device,
+                          threshold=float(cfg.get("gate0_mask_threshold", 0.5)),
+                          max_batches=cfg.get("val_max_batches"))
+        passed = m["iou"] >= thr
+        bar = "PASS" if passed else "FAIL"
+        print(f"\n{'=' * 66}\n[stage0] GATE 0 -- mask IoU (EMA weights, threshold 0.5)\n"
+              f"  aggregate IoU : {m['iou']:.4f}   (gate: >= {thr})\n"
+              f"  per-image mean: {m['iou_per_image']:.4f}   worst frame: {m['iou_min']:.4f}\n"
+              f"  frames        : {m['n']}  ({m['empty']} with no drops in either)\n"
+              f"  RESULT        : {bar}\n{'=' * 66}")
+
+        if passed or not strict:
+            torch.save(eng.state_dict(), dst)
+            if not passed:
+                print(f"[stage0] gate0_strict is false -- saved anyway to {dst}")
+            return
+        fail_dst = os.path.join(out_dir, "stage0_FAILED_GATE.pth")
+        torch.save(eng.state_dict(), fail_dst)
+        raise RuntimeError(
+            f"Gate 0 FAILED: mask IoU {m['iou']:.4f} < {thr}.\n"
+            f"  Weights were NOT lost -- they are in {fail_dst}.\n"
+            f"  `stage0.pth` was deliberately not written, so Stage 1 will not\n"
+            f"  run on a mask branch that has not learned anything.\n"
+            f"  Most likely causes, in order:\n"
+            f"    1. too few Stage-0 steps -- raise `steps` in the config\n"
+            f"    2. MASK_FLOOR wrong for this data -- run\n"
+            f"       python -m dgrnet.tools.measure_mask_floor --data <dataset dir>\n"
+            f"    3. Blur/ is a copy of Clear/ -- then the mask target is the whole\n"
+            f"       frame and Phi_M cannot learn it. See TRAINING_GUIDE.md section 6.\n"
+            f"  To override knowingly, set `gate0_strict: false` in the config.")
 
     try:
         while eng.step < steps:

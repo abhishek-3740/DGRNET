@@ -36,13 +36,148 @@ def measure(pairs, n: int = 200):
           f"{(lo*hi)**0.5:.3f} -> noise {lo/((lo*hi)**0.5):.3f}  (2x worse)")
     return rec
 
+def measure_real(root: str, n_images: int = 200, crop: int = 128,
+                 crops_per_image: int = 8, seed: int = 0):
+    """Measure the floor on REAL data, with no hand-labelling.
+
+    The fixture path above knows which crops are drop-free because it made them.
+    Real data has no such label, and inventing one by thresholding would be
+    circular -- the threshold is exactly what we are trying to derive.
+
+    So instead: draw many random crops, take each crop's `max |x~ - x0|`, and
+    look at the distribution.  If the mask target is separable at all, that
+    distribution is bimodal -- a tight noise cluster near zero and a broad drop
+    cluster far above it -- and the floor belongs in the empty gap between them.
+    The gap is found as the largest MULTIPLICATIVE jump between consecutive
+    sorted values (multiplicative, not absolute: these span orders of magnitude,
+    and an absolute rule just finds the biggest number).
+    """
+    import random
+
+    from ..data.raindrop_clarity import MASK_FLOOR, RaindropClarity, _load
+
+    ds = RaindropClarity(roots=[{"name": "d", "path": root}], patch_size=crop,
+                         train=False)
+    if len(ds) == 0:
+        print(f"  !! no samples under {root} -- expected Drop/, Blur/, Clear/ inside")
+        return None
+
+    rng = random.Random(seed)
+    idxs = list(range(len(ds)))
+    rng.shuffle(idxs)
+    idxs = idxs[:n_images]
+
+    maxima = []
+    for k, i in enumerate(idxs, 1):
+        s = ds.samples[i]
+        xt, x0 = _load(s["x_tilde"]), _load(s["x0"])
+        raw = raw_mask(xt[None], x0[None])[0, 0]
+        H, W = raw.shape
+        if H < crop or W < crop:
+            maxima.append(float(raw.max()))
+            continue
+        for _ in range(crops_per_image):
+            y = rng.randint(0, H - crop)
+            x = rng.randint(0, W - crop)
+            maxima.append(float(raw[y:y + crop, x:x + crop].max()))
+        if k % 50 == 0:
+            print(f"    {k}/{len(idxs)} images")
+
+    v = torch.tensor(sorted(maxima))
+    n = v.numel()
+    print(f"\n  {n:,} crops of {crop}px from {len(idxs)} images under {root}")
+    print("  percentiles of per-crop max |x~ - x0|:")
+    for p in (1, 5, 10, 25, 50, 75, 95, 99):
+        print(f"    p{p:<3d} {float(v[min(n - 1, int(n * p / 100))]):.4f}")
+    print(f"    min  {float(v[0]):.4f}      max  {float(v[-1]):.4f}")
+
+    # largest multiplicative gap, ignoring the extreme tails
+    lo_i, hi_i = max(1, int(n * 0.01)), int(n * 0.99)
+    seg = v[lo_i:hi_i].clamp_min(1e-8)
+    ratios = seg[1:] / seg[:-1]
+    j = int(ratios.argmax())
+    gap_lo, gap_hi, gap = float(seg[j]), float(seg[j + 1]), float(ratios[j])
+    frac_below = float((v < gap_hi).float().mean())
+
+    print(f"\n  largest multiplicative gap: {gap_lo:.4f} -> {gap_hi:.4f}  ({gap:.2f}x)")
+    print(f"  {100 * frac_below:.1f}% of crops fall below it")
+
+    if gap < 2.0:
+        # No gap has TWO very different causes and they must not be reported
+        # the same way.  If the whole distribution sits far above the floor,
+        # there is no noise cluster because every crop genuinely contains drops
+        # -- the floor is simply never reached, which is the safe outcome.  If
+        # the distribution straddles or sits below the floor, the target is not
+        # separable and something is actually wrong.
+        below = 100 * float((v < MASK_FLOOR).float().mean())
+        headroom = float(v[0]) / MASK_FLOOR
+        print(f"\n  no bimodal gap (largest jump {gap:.2f}x < 2x).")
+        if headroom >= 2.0:
+            print(f"  -> BENIGN. The quietest crop is {float(v[0]):.4f}, "
+                  f"{headroom:.1f}x above MASK_FLOOR = {MASK_FLOOR}.")
+            print(f"     Every crop on this split contains drops, so there is no")
+            print(f"     noise cluster to separate. The floor is INERT here "
+                  f"({below:.1f}% of crops below it)")
+            print(f"     and cannot amplify anything. No change needed.")
+            print(f"     NOTE this does not validate the floor for splits that DO")
+            print(f"     contain drop-free regions -- re-run on those.")
+        else:
+            print(f"  !! NOT BENIGN. The quietest crop ({float(v[0]):.4f}) is only")
+            print(f"     {headroom:.2f}x the floor, and {below:.1f}% of crops fall")
+            print(f"     below it. The mask target is not cleanly separable.")
+            print(f"     Check that Blur/ is the real intermediate image and not a")
+            print(f"     copy of Clear/ before running Stage 0.")
+        return None
+
+    rec = gap_hi / 2.0
+    print(f"\n  RECOMMENDED MASK_FLOOR = {rec:.3f}"
+          f"   (worst sub-gap crop -> {gap_lo / rec:.3f}; faintest above-gap "
+          f"crop {gap_hi:.3f} still >> floor)")
+    print(f"  CURRENT   MASK_FLOOR = {MASK_FLOOR}")
+    if MASK_FLOOR > gap_hi:
+        print(f"  !! CURRENT FLOOR IS TOO HIGH -- it sits ABOVE the faintest real")
+        print(f"     drop ({gap_hi:.4f}), so genuine drops are being suppressed.")
+    elif MASK_FLOOR < gap_lo:
+        print(f"  !! CURRENT FLOOR IS TOO LOW -- noise up to {gap_lo:.4f} is being")
+        print(f"     amplified to {gap_lo / MASK_FLOOR:.2f}, training Phi_M to "
+              f"hallucinate drops.")
+    else:
+        print("  -> current floor sits INSIDE the empty gap: correct, no change needed.")
+    return rec
+
+
 if __name__ == "__main__":
-    from ..data.fixtures import make_drop_free_crop, make_sample, CATEGORIES
-    print("\n=== mask floor, measured on FIXTURES (re-run on real data at B2) ===")
-    def gen():
-        for s in range(40):
-            xt, b0 = make_drop_free_crop(64, 64, seed=s); yield xt, b0, False
-        for s in range(40):
-            smp = make_sample(64, 64, CATEGORIES[s % 4], seed=100 + s)
-            yield smp.x_tilde, smp.x0, True
-    measure(gen(), n=80)
+    ap = argparse.ArgumentParser(
+        description="Derive MASK_FLOOR from data. Run this BEFORE Stage 0.")
+    ap.add_argument("--data", default=None,
+                    help="dataset root containing Drop/ Blur/ Clear/, e.g. "
+                         "Dataset/Day_RainDrop_Train. Omit to run on fixtures.")
+    ap.add_argument("--config", default=None,
+                    help="read the first entry of `roots:` from this YAML instead")
+    ap.add_argument("--n-images", type=int, default=200)
+    ap.add_argument("--crop", type=int, default=128)
+    ap.add_argument("--crops-per-image", type=int, default=8)
+    a = ap.parse_args()
+
+    root = a.data
+    if root is None and a.config:
+        import yaml
+        with open(a.config) as fh:
+            roots = (yaml.safe_load(fh) or {}).get("roots") or []
+        if roots:
+            root = roots[0]["path"]
+
+    if root:
+        print(f"\n=== mask floor, measured on REAL data: {root} ===")
+        measure_real(root, a.n_images, a.crop, a.crops_per_image)
+    else:
+        from ..data.fixtures import make_drop_free_crop, make_sample, CATEGORIES
+        print("\n=== mask floor, measured on FIXTURES ===")
+        print("    (pass --data <dir> or --config <yaml> to measure real data)")
+        def gen():
+            for s in range(40):
+                xt, b0 = make_drop_free_crop(64, 64, seed=s); yield xt, b0, False
+            for s in range(40):
+                smp = make_sample(64, 64, CATEGORIES[s % 4], seed=100 + s)
+                yield smp.x_tilde, smp.x0, True
+        measure(gen(), n=80)

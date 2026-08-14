@@ -3,12 +3,20 @@
 **Degradation-Grounded Restoration Network** — day/night raindrop removal for the
 Raindrop Clarity / NTIRE benchmark.
 
-**10,986,189 parameters** (10.99 M) — 2.4× smaller than the 26.1 M Restormer it
-replaces, 14.7× smaller than the 161.9 M NTIRE 2026 pipeline.
+**10,132,701 parameters** (10.13 M) — 2.6× smaller than the 26.1 M Restormer it
+replaces, 16.0× smaller than the 161.9 M NTIRE 2026 pipeline.
 
-> **Status:** architecture and training scripts complete and CPU-verified
-> (11/11 suites, 307 checks, 0 failures). **Blocked on GPU** for actual training.
-> Nothing here is evidence of restoration quality yet — that needs Gate 1.
+> The encoder/latent blocks are verified **numerically identical** to the
+> published Histoformer, and the decoder blocks to NAFNet, by weight-copy and
+> tensor diff against the upstream repositories (`tests/test_v17_*`). That check
+> is what removed 853,488 parameters of duplicated dynamic-range convolution.
+
+> **Status:** architecture and training scripts complete, CPU-verified on real
+> data (13/13 suites, 0 failures), and the encoder/decoder blocks verified
+> numerically against the upstream Histoformer and NAFNet sources.
+> **Blocked on GPU** for actual training. A 200-step CPU run on the local split
+> trains cleanly and improves validation monotonically (23.53 → 23.66 dB), but
+> **nothing here is evidence of restoration quality** — that needs Gate 1.
 
 ---
 
@@ -89,12 +97,19 @@ python -m dgrnet.train.stage1_pretrain --stage 2 # fine-tuning        100 k it.
 
 Training gates — do not skip them:
 
-| Stage | Gate |
-|---|---|
-| 0 — grounding warm-up | mask IoU ≥ 0.55 |
-| 1 — pre-training, 128→192→256 px | **PSNR ≥ 26.5 dB** (EMA, no TTA) |
-| 2 — fine-tuning @ 384 px | PSNR ≥ 27.3 dB, LPIPS ≤ 0.30 |
-| 3 — scene-level TTA | ≥ +0.8 score |
+| Stage | Gate | Measured by |
+|---|---|---|
+| 0 — grounding warm-up | mask IoU ≥ 0.55 | *not yet implemented* |
+| 1 — pre-training, 128→192→256 px | **PSNR ≥ 26.5 dB** (EMA, no TTA) | `val_every` pass |
+| 2 — fine-tuning @ 384 px | PSNR ≥ 27.3 dB, LPIPS ≤ 0.30 | `val_every` pass |
+| 3 — scene-level TTA | ≥ +0.8 score | `infer/stage3_scene.py` |
+
+Stages 1 and 2 validate every `val_every` steps on a **scene-level** holdout
+(`val_frac`, or an explicit `val_roots`), reporting
+`Score = PSNR(Y) + 10·SSIM(Y) − 5·LPIPS` on **EMA weights, no TTA** — which is
+how both gates are specified — and saving `{stage}_best.pth` on every
+improvement. The split is by scene and never by frame: consecutive frames of one
+scene are near-duplicates, so a frame-level split leaks and every gate reads high.
 
 Gate 1 is the checkpoint that decides whether the remaining ~8 days of compute
 are worth spending. Budget ~10 days on one RTX 4090 / A100 (24–40 GB).
@@ -115,7 +130,9 @@ dgrnet/
 ├── eval/        metrics.py     Score = PSNR + 10·SSIM − 5·LPIPS
 ├── tools/       count_params · safety_checks · profile_mem · measure_mask_floor
 └── configs/     dgrnet_base.yaml
-tests/           V1–V15 ladder + real-data micro-verification + Phase B dry-runs
+tests/           V1–V17 ladder + real-data micro-verification + Phase B dry-runs
+                 V17 = weight-copy equivalence vs the upstream Histoformer /
+                 NAFNet clones; skips cleanly when they are absent
 ```
 
 ## Non-obvious invariants
@@ -124,10 +141,15 @@ Each of these is a silent failure — none raises on its own. They are enforced 
 assertions or structure, not by care, and `tools/safety_checks.py` re-checks all
 14.
 
-- **Input is padded to a multiple of 32, not 8.** DHSA splits `HW` into equal
-  bins at every level; at a multiple of 8 no bin count divides evenly at the
-  latent level. At 32, `bins ∈ {4,8,16}` all work, so sequence padding — and the
-  `softmax([-inf,…]) = NaN` it drags in — cannot arise.
+- **Input is padded to a multiple of 32, not 8.** DHSA needs `HW % num_heads == 0`
+  at every level. Measured: at a multiple of 8 the latent lands on odd extents
+  (129×193 → 136×200 → 17×25, `HW = 425`) and **every** head count above 1 fails;
+  at 32 all of `{1,2,4,8}` work at all four levels. There is no `bins`
+  hyperparameter — upstream has none, the bin factor **is** `num_heads`.
+  (Upstream zero-pads the sequence and lets `softmax_1` absorb it; an earlier
+  note here claimed padding drags in a `softmax([-inf,…]) = NaN` path, which
+  describes a masking approach upstream does not use. The conclusion held, the
+  reason did not.)
 - **The DHSA sort is `stable=True` and runs in fp32 under `autocast(enabled=False)`.**
   bf16 collapses a 147 k-element feature map to ~1.3 k distinct values (99.1 %
   tied), destroying the intensity ordering the mechanism is built on. An unstable
@@ -145,11 +167,45 @@ assertions or structure, not by care, and `tools/safety_checks.py` re-checks all
   hallucinate drops, with no signature in the loss curve.
 - **EMA updates once per optimizer step**, not per micro-batch — otherwise the
   effective decay is `0.999^accum`.
+- **Validation runs on the EMA shadow, at batch_size 1, on a scene-level split.**
+  The live weights are a different model than the gate is about; ragged batches
+  mis-weight the short one; a frame-level split leaks near-duplicate neighbours.
+- **`norm: instance` is invariant to *per-channel* affine change, not to uniform
+  brightness.** LayerNorm2d already cancels a uniform offset (measured: max|Δ| =
+  0.0 at +0.7), so the usual "it handles dark night scenes" claim is false for
+  it. What InstanceNorm actually removes is colour cast and per-channel
+  contrast. V16 tests that distinction; a test using a uniform offset passes for
+  both norms and proves nothing.
+
+## Training this on your own machine
+
+If you were handed this repository to **run the training**, do not read the rest
+of this file — start here instead:
+
+- **[`TRAINING_GUIDE.md`](./TRAINING_GUIDE.md)** — step-by-step, assumes no prior
+  knowledge. Installing Python, downloading the data, what to type, what the
+  output means, and what to do when it breaks. Written for a laptop.
+- **[`LLM_TRAINING_BRIEF.md`](./LLM_TRAINING_BRIEF.md)** — paste this into any AI
+  assistant and it can walk you through the process, diagnose errors, and tell
+  you honestly what the result is worth.
+- **[`dgrnet/configs/dgrnet_laptop_day.yaml`](./dgrnet/configs/dgrnet_laptop_day.yaml)**
+  — the laptop config: Day split only, reduced curriculum, 6–8 GB VRAM budget.
+
+**Training is resumable.** Re-running the same command after any interruption —
+Ctrl+C, crash, power loss, closed lid — continues from the last checkpoint
+(`ckpt_every: 250`, a few minutes). Verified by `tests/test_v18_resume.py`.
+
+> The laptop schedule is **Day-only data at ~1/8 the steps** of the full recipe.
+> Landing below the 26.5 dB Gate-1 bar is the *expected* outcome there, not an
+> operator error. See `LLM_TRAINING_BRIEF.md` §7.
 
 ## Documents
 
 - [`ARCHITECTURE_SPEC.md`](./ARCHITECTURE_SPEC.md) — architecture, losses, training
-  procedure, and what was deliberately excluded
+  procedure, and what was deliberately excluded. **Starts with a plain-English
+  glossary (§0.0) defining every acronym used anywhere in the project** — DHSA,
+  DGFF, SFT, BHR/FHR, EMA, LPIPS, and the rest — plus a four-sentence summary of
+  what the network does. Read that first if the notation is unfamiliar.
 - [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — build order and the
   verification ladder
 - [`PROGRESS_LOG.md`](./PROGRESS_LOG.md) — what was built, what broke, measured

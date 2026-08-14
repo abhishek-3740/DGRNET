@@ -19,6 +19,9 @@ SUITES = [
     ("V7/V8/V9    training engine",       ["tests/test_v7v8v9_engine.py"]),
     ("A10/V10     metrics + TTA",         ["tests/test_v10_metrics_tta.py"]),
     ("V11         scene fusion",          ["tests/test_v11_scene.py"]),
+    ("V16      norm option + validate",   ["tests/test_v16_norm_val.py"]),
+    ("V17      vs Histoformer/NAFNet",    ["tests/test_v17_reference_equivalence.py"]),
+    ("V18      resume after interrupt",   ["tests/test_v18_resume.py"]),
     ("spec §8     safety checklist",      ["-m", "dgrnet.tools.safety_checks"]),
     # Real-data suites.  Both SKIP cleanly (exit 0) when Dataset/ is absent, so
     # the ladder stays runnable on a machine that has only the code.

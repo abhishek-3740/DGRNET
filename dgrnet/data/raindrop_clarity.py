@@ -106,7 +106,9 @@ class RaindropClarity(Dataset):
 
     def __init__(self, roots: List[Dict], patch_size: int = 128, train: bool = True,
                  cache_path: Optional[str] = None, seed: int = 42,
-                 limit: Optional[int] = None):
+                 limit: Optional[int] = None, split: str = "all",
+                 val_frac: float = 0.05):
+        assert split in ("all", "train", "val"), split
         self.patch, self.train, self.seed = patch_size, train, seed
         # NO self.rng here.  A seeded Random stored on the dataset is COPIED into
         # every DataLoader worker, so all workers draw the identical crop and
@@ -141,6 +143,23 @@ class RaindropClarity(Dataset):
                         category=f"{domain}_{'rd' if is_trip else 'bg'}_focus",
                         is_triplet=is_trip,
                     ))
+
+        # ---- held-out split, BY SCENE -----------------------------------
+        # Splitting by frame would leak: consecutive frames of one scene are
+        # near-duplicates, so a frame-level val set is mostly images whose
+        # neighbours were trained on, and every gate reads high.  Splitting by
+        # scene_id is the only honest option here.  Deterministic given `seed`,
+        # so the train and val instances partition the same scene list without
+        # having to communicate.  Runs BEFORE `limit`, or a small dry-run limit
+        # would leave the val side empty.
+        if split != "all":
+            scenes = sorted(set(s["scene_id"] for s in self.samples))
+            n_held = max(1, int(round(len(scenes) * val_frac))) if scenes else 0
+            held = set(random.Random(seed).sample(scenes, n_held))
+            self.samples = [s for s in self.samples
+                            if (s["scene_id"] in held) == (split == "val")]
+            print(f"[RaindropClarity] split={split}: {len(self.samples)} samples "
+                  f"from {n_held}/{len(scenes)} held-out scenes (seed {seed})")
 
         # `limit` keeps a deterministic, scene-spread slice for CPU smoke tests
         # (it strides rather than truncating, so a limit of 12 does not land

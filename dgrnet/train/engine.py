@@ -15,6 +15,55 @@ import torch
 import torch.nn as nn
 
 
+@torch.no_grad()
+def validate(model: nn.Module, loader, device, lpips_metric=None,
+             max_batches: Optional[int] = None) -> Dict[str, float]:
+    """Challenge-protocol validation.  Gates 1 and 2 (spec §3) are read off this.
+
+    Returns dict(psnr, ssim, lpips, score, n) averaged PER IMAGE, using
+    dgrnet.eval.metrics -- studio-swing BT.601 luma and a 'valid'-window SSIM,
+    the MATLAB/basicsr convention the leaderboard is computed with.
+
+    Two things this must get right, both of which are easy to get wrong:
+
+    * **Pass the EMA SHADOW, not the live model.**  Both gates are specified
+      "with EMA weights, no TTA".  Validating the live weights measures a
+      different model than the one the gate is about, and it reads lower.
+    * **batch_size must be 1.**  Averaging per-batch means over ragged batches
+      silently weights the last, short batch like a full one.  With full-size
+      val frames there is no reason to batch anyway, so this asserts rather
+      than trying to be clever about it.
+
+    No autocast: metrics are protocol numbers and belong in fp32.  No TTA -- the
+    ensembling in dgrnet/infer/ is a Stage-3 concern and would make the Gate-1
+    reading incomparable to the number the gate was set from.
+    """
+    from ..eval.metrics import challenge_score, evaluate
+
+    was_training = model.training
+    model.eval()
+    acc = {"psnr": 0.0, "ssim": 0.0, "lpips": 0.0}
+    n = 0
+    for i, batch in enumerate(loader):
+        if max_batches is not None and i >= max_batches:
+            break
+        x = batch["x_tilde"].to(device)
+        assert x.shape[0] == 1, (
+            f"validation loader must use batch_size=1, got {x.shape[0]} -- "
+            f"see the docstring")
+        pred = model(x)["out"].float()
+        m = evaluate(pred, batch["b0"].to(device).float(), lpips_metric)
+        for k in acc:
+            acc[k] += m[k]
+        n += 1
+    model.train(was_training)
+
+    out = {k: v / n for k, v in acc.items()} if n else dict(acc)
+    out["score"] = challenge_score(out["psnr"], out["ssim"], out["lpips"])
+    out["n"] = n
+    return out
+
+
 def set_seed(seed: int = 42):
     random.seed(seed)
     np.random.seed(seed)

@@ -6,18 +6,38 @@ below produces plausible-looking output and trains to a *worse* optimum without
 raising an error, so each is guarded by an assertion or a structural choice
 rather than by care.
 
-THE THREE HARD REQUIREMENTS (plan §4.1):
+V17 NOTE -- THIS FILE WAS CORRECTED AGAINST THE UPSTREAM SOURCE.
+`tests/test_v17_reference_equivalence.py` weight-copies our DHSA/DGFF onto
+`Histoformer/basicsr/models/archs/histoformer_arch.py` and diffs the tensors.
+Before that suite existed, four divergences had gone unnoticed because every
+other check is structural (shapes, finiteness, dtype) and a wrong-but-consistent
+block passes all of them:
 
-(i)   Bin divisibility is structural, never patched with sequence padding.
-      HW must divide by `bins` at every level.  Measured::
+    * a dr_pw/dr_dw conv pair upstream does not have (853,488 params, 7.77 %)
+    * the spatial pre-sort was never undone, so the attention output was
+      spatially permuted relative to the tensor the residual adds it to
+    * `bins` was a free hyperparameter; upstream has no such thing -- the bin
+      factor IS num_heads, and it is folded into the CHANNEL axis
+    * plain softmax instead of upstream's softmax_1
 
-          input padded to a multiple of  8 -> works for bins in {}       <- broken for ALL
-          input padded to a multiple of 32 -> works for bins in {4,8,16}
+All four are now fixed and pinned by numerical equivalence, not by reading.
 
-      So the network pads its input to 32 (see dgrnet/data/transforms.py) and
-      constrains bins to {4,8,16}.  No padded elements exist, so no attention
-      mask is needed -- and the softmax([-inf,...]) = NaN path that an
-      all-padding bin would create can never be reached.
+THE HARD REQUIREMENTS (plan §4.1):
+
+(i)   Divisibility is structural, never patched with sequence padding.
+      HW must divide by `factor` (== num_heads, <= 8) at every level.  Pad-to-32
+      is load-bearing for the ATTENTION, not just for the three downsamples --
+      measured over the V12 test sizes::
+
+          pad to  8 -> factor 1 OK; factors 2, 4, 8 ALL fail
+                       (129x193 -> 136x200 -> 17x25 at level 3, HW=425)
+          pad to 32 -> factors 1, 2, 4, 8 all OK at all four levels
+
+      Upstream instead F.pads the flattened sequence with CONSTANT ZERO and
+      relies on softmax_1 to keep it finite.  An earlier note here claimed
+      padding "drags in the softmax([-inf,...]) = NaN path" -- that describes a
+      MASKING approach upstream does not use, and was wrong about upstream.  The
+      pad-to-32 conclusion stands; only that one justification for it was bad.
 
 (ii)  torch.sort(..., stable=True), always.  The default is stable=False, which
       leaves tie order unspecified.  Gradient checkpointing recomputes the
@@ -41,9 +61,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VALID_BINS = (4, 8, 16)
-
-
 def _round8(v: int) -> int:
     return max(8, int(round(v / 8.0)) * 8)
 
@@ -51,26 +68,58 @@ def _round8(v: int) -> int:
 class DHSA(nn.Module):
     """Dynamic-range Histogram Self-Attention.
 
-    Attention is transposed (channel-wise, Restormer-style) but computed
-    INDEPENDENTLY WITHIN EACH BIN, which keeps it O(head_dim^2 * HW) -- linear
-    in pixels -- while giving the receptive field a *dynamic range* rather than
-    a spatial extent.
+    Structurally identical to Histoformer's `Attention_histogram`; V17 proves it
+    by weight-copy and tensor diff.  Submodule names deliberately match upstream
+    (`qkv`, `qkv_dwconv`, `project_out`, `temperature`) so a state dict moves
+    between the two without a mapping table.
+
+    THE MECHANISM, in the order it happens:
+
+    1. Sort the FIRST HALF of the channels spatially -- along -2, then -1 -- so
+       a plain convolution afterwards operates across similar *intensities*
+       rather than spatial neighbours.  Keep both permutations; step 6 undoes
+       them.  There is NO separate "dynamic-range convolution" module: the
+       1x1 -> 3x3-depthwise that the spec described as one IS `qkv`/`qkv_dwconv`.
+       Building both was a 853,488-parameter duplication (7.77 % of the model).
+
+    2. qkv -> chunk(5): two Q-K pairs and one V.
+
+    3. Sort V by intensity along the flattened HW; gather Q1,K1,Q2,K2 with the
+       SAME permutation so every tensor is in histogram order.
+
+    4. Two reshapes of the same sorted sequence (see `_reshape_attn`):
+         BHR -- HW read as (factor, hw): strided grouping  -> long-range
+         FHR -- HW read as (hw, factor): contiguous grouping -> fine-grained
+       In BOTH, `factor` is folded into the CHANNEL axis, so attention is one
+       (head_dim*factor)^2 transposed matrix per head -- NOT one attention per
+       bin.  `factor` is num_heads; upstream has no free `bins` hyperparameter
+       and neither do we any more.
+
+    5. Combine multiplicatively (A_B * A_F), unsort the intensity permutation,
+       project out.
+
+    6. Undo the step-1 spatial sort on the first half of the channels.  Omitting
+       this leaves the attention output spatially permuted relative to the
+       tensor the block's residual adds it to.  It raises no error and every
+       shape check still passes.
     """
 
-    def __init__(self, dim: int, num_heads: int, bins: int = 8, bias: bool = True):
+    def __init__(self, dim: int, num_heads: int, bias: bool = True):
         super().__init__()
         assert dim % num_heads == 0, f"dim {dim} must divide num_heads {num_heads}"
-        assert bins in VALID_BINS, f"bins must be one of {VALID_BINS}, got {bins}"
-        self.dim, self.num_heads, self.bins = dim, num_heads, bins
+        # NOTE: no constraint on head_dim parity.  An earlier version asserted
+        # `(dim // num_heads) % 2 == 0`, reasoning that the c//2 channel split
+        # had to stay head-aligned.  It does not -- the split feeds the spatial
+        # sort, which is per-channel and knows nothing about heads -- and
+        # upstream has no such constraint.  It rejected dim=36 with 4 heads.
+        self.dim, self.num_heads = dim, num_heads
+        self.factor = num_heads          # upstream: self.factor = num_heads
         self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1))
 
-        # dynamic-range convolution
-        self.dr_pw = nn.Conv2d(dim, dim, 1, bias=bias)
-        self.dr_dw = nn.Conv2d(dim, dim, 3, 1, 1, groups=dim, bias=bias)
-
         # two Q-K pairs (2*dim each) + one V (dim) = 5*dim
-        self.qkv_pw = nn.Conv2d(dim, dim * 5, 1, bias=bias)
-        self.qkv_dw = nn.Conv2d(dim * 5, dim * 5, 3, 1, 1, groups=dim * 5, bias=bias)
+        self.qkv = nn.Conv2d(dim, dim * 5, 1, bias=bias)
+        self.qkv_dwconv = nn.Conv2d(dim * 5, dim * 5, 3, 1, 1, groups=dim * 5,
+                                    bias=bias)
         self.project_out = nn.Conv2d(dim, dim, 1, bias=bias)
 
     # -- requirement (ii)+(iii): stable, fp32, autocast-proof -------------
@@ -79,75 +128,109 @@ class DHSA(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             return torch.sort(x.float(), dim=dim, stable=True)
 
-    def _dynamic_range_conv(self, x: torch.Tensor) -> torch.Tensor:
-        """Sort half the channels horizontally then vertically, so a plain
-        convolution operates across similar *intensities* instead of spatial
-        neighbours."""
-        f1, f2 = x.chunk(2, dim=1)
-        f1 = self._stable_sort_fp32(f1, dim=-1).values      # horizontal
-        f1 = self._stable_sort_fp32(f1, dim=-2).values      # vertical
-        f1 = f1.to(x.dtype)
-        return self.dr_dw(self.dr_pw(torch.cat([f1, f2], dim=1)))
+    @staticmethod
+    def _softmax_1(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        """exp(x) / (sum(exp(x)) + 1)  -- upstream's `softmax_1`.
 
-    def _bin_attend(self, q, k, v, n_bins: int, n_elem: int):
-        """Transposed attention inside each bin.
+        The extra 1 in the denominator lets a row attend to NOTHING (its outputs
+        go to zero) instead of being forced to distribute a full unit of
+        attention mass.  Rows sum to < 1 by construction; that is intended.
 
-        q,k,v : (B, heads, head_dim, HW).  Reshaped to (B, heads, n_bins,
-        head_dim, n_elem); attention is (head_dim x head_dim) per bin.
+        Computed with the row max shifted out, which upstream does not do: its
+        `x.exp()` overflows to inf once a logit passes ~88 in fp32, and
+        `temperature` is learnable and unbounded.  Shifting is exactly equal --
+        the constant 1 becomes exp(-m) -- and cannot overflow.
         """
-        b, h, d, _ = q.shape
-        shape = (b, h, d, n_bins, n_elem)
-        q = q.reshape(shape).permute(0, 1, 3, 2, 4)          # B,h,bins,d,n
-        k = k.reshape(shape).permute(0, 1, 3, 2, 4)
-        v = v.reshape(shape).permute(0, 1, 3, 2, 4)
+        m = x.max(dim, keepdim=True).values
+        e = (x - m).exp()
+        return e / (e.sum(dim, keepdim=True) + (-m).exp())
 
+    def _reshape_attn(self, q, k, v, if_box: bool):
+        """Transposed attention with the bin factor folded into the channels.
+
+        Input tensors are (b, c, HW) in histogram order.  Upstream expresses the
+        reshape in einops as::
+
+            BHR  "b (head c) (factor hw) -> b head (c factor) hw"
+            FHR  "b (head c) (hw factor) -> b head (c factor) hw"
+
+        Written here with reshape/permute so the project keeps zero dependency
+        on einops.  BHR is a pure reshape (the axes already nest in the right
+        order); FHR needs one transpose because `factor` is the INNER axis of HW
+        there and has to move next to the channels.
+        """
+        b, c, n = q.shape
+        f, nh = self.factor, self.num_heads
+        hd = c // nh                                   # head_dim
+        hw = n // f
+
+        def to_tar(t):
+            if if_box:                                 # (head c) (factor hw)
+                return t.reshape(b, nh, hd * f, hw)
+            # (head c) (hw factor) -> swap hw/factor, then merge factor into c
+            return t.reshape(b, nh, hd, hw, f).permute(0, 1, 2, 4, 3) \
+                    .reshape(b, nh, hd * f, hw)
+
+        def to_ori(t):
+            if if_box:
+                return t.reshape(b, c, n)
+            return t.reshape(b, nh, hd, f, hw).permute(0, 1, 2, 4, 3) \
+                    .reshape(b, c, n)
+
+        q, k, v = to_tar(q), to_tar(k), to_tar(v)
         q = F.normalize(q, dim=-1)
         k = F.normalize(k, dim=-1)
-        attn = (q @ k.transpose(-2, -1)) * self.temperature.view(1, h, 1, 1, 1)
-        attn = attn.softmax(dim=-1)
-        out = attn @ v                                       # B,h,bins,d,n
-        return out.permute(0, 1, 3, 2, 4).reshape(b, h, d, n_bins * n_elem)
+        attn = (q @ k.transpose(-2, -1)) * self.temperature
+        attn = self._softmax_1(attn, dim=-1)
+        return to_ori(attn @ v)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
         hw = h * w
-        B = self.bins
-        # requirement (i): structural, not patched.  If this fires the input was
-        # padded to 8 instead of 32 -- fix the padding, never pad the sequence.
-        assert hw % B == 0, (
-            f"HW={hw} ({h}x{w}) not divisible by bins={B}. Pad the INPUT to a "
-            f"multiple of 32 (dgrnet.data.transforms.pad_to_multiple), do not "
-            f"pad the attention sequence.")
+        # requirement (i): structural, not patched.  Cannot fire for any
+        # supported head count once the input is padded to 32.
+        assert hw % self.factor == 0, (
+            f"HW={hw} ({h}x{w}) not divisible by factor={self.factor}. Pad the "
+            f"INPUT to a multiple of 32 (dgrnet.data.transforms.pad_to_multiple), "
+            f"do not pad the attention sequence.")
 
-        feat = self._dynamic_range_conv(x)
-        qkv = self.qkv_dw(self.qkv_pw(feat))
-        q1, k1, q2, k2, v = qkv.chunk(5, dim=1)              # each (b, dim, h, w)
+        # ---- 1. spatial sort of the first half (upstream order: -2 then -1) --
+        # Upstream writes this back with `x[:, :c//2] = x_sort`, mutating the
+        # CALLER's tensor.  We rebuild instead; V17 asserts we leave x untouched.
+        half = c // 2
+        s, idx_h = self._stable_sort_fp32(x[:, :half], dim=-2)
+        s, idx_w = self._stable_sort_fp32(s, dim=-1)
+        x = torch.cat([s.to(x.dtype), x[:, half:]], dim=1)
 
-        # ---- sort V by intensity; gather Q/K with the SAME permutation ----
-        v_flat = v.reshape(b, c, hw)
-        v_sorted, idx = self._stable_sort_fp32(v_flat, dim=-1)
-        v_sorted = v_sorted.to(x.dtype)
+        # ---- 2. qkv --------------------------------------------------------
+        qkv = self.qkv_dwconv(self.qkv(x))
+        q1, k1, q2, k2, v = qkv.chunk(5, dim=1)
+
+        # ---- 3. intensity sort; gather Q/K with the SAME permutation -------
+        v, idx = self._stable_sort_fp32(v.reshape(b, c, hw), dim=-1)
+        v = v.to(x.dtype)
 
         def take(t):
             return torch.gather(t.reshape(b, c, hw), -1, idx)
 
         q1, k1, q2, k2 = take(q1), take(k1), take(q2), take(k2)
 
-        nh, hd = self.num_heads, c // self.num_heads
-        rs = lambda t: t.reshape(b, nh, hd, hw)
+        # ---- 4/5. BHR and FHR, unsort each, combine ------------------------
+        out1 = self._reshape_attn(q1, k1, v, True)
+        out2 = self._reshape_attn(q2, k2, v, False)
+        # Unsorting each branch then multiplying is what upstream does.  It is
+        # equivalent to multiplying then unsorting once -- the same permutation
+        # applied to both factors -- but kept in this order to stay diffable
+        # against the reference.
+        out1 = out1.scatter(-1, idx, out1)
+        out2 = out2.scatter(-1, idx, out2)
+        out = self.project_out((out1 * out2).reshape(b, c, h, w))
 
-        # BHR: B bins of HW/B elements each   -> long-range / global
-        a_b = self._bin_attend(rs(q1), rs(k1), rs(v_sorted), B, hw // B)
-        # FHR: HW/B bins of B elements each   -> fine-grained / local
-        a_f = self._bin_attend(rs(q2), rs(k2), rs(v_sorted), hw // B, B)
-        out = (a_b * a_f).reshape(b, c, hw)
-
-        # ---- UNSORT: scatter back to original spatial positions ----------
-        # Easy to omit; the network still trains, just worse, with no error.
-        # scatter_ with the same idx is the exact inverse of the gather above.
-        restored = torch.empty_like(out)
-        restored.scatter_(-1, idx, out)
-        return self.project_out(restored.reshape(b, c, h, w))
+        # ---- 6. undo the step-1 spatial sort -------------------------------
+        first = out[:, :half]
+        first = first.scatter(-1, idx_w, first)
+        first = first.scatter(-2, idx_h, first)
+        return torch.cat([first, out[:, half:]], dim=1)
 
 
 class DGFF(nn.Module):
@@ -158,14 +241,37 @@ class DGFF(nn.Module):
 
     The pixel-shuffle is what makes this CHEAP, not expensive: it trades a 4x
     channel reduction for 4x the spatial extent, so the depthwise convolutions
-    run on dim*r/8 channels instead of dim*r.  Parameters are 1.5 * h * dim.
+    run on dim*r/8 channels instead of dim*r.
+
+    WIDTH -- `full_width` (V17).  Upstream's `project_in` emits
+    `hidden_features*2`; ours emits `h`.  At the same nominal expansion our
+    block is therefore EXACTLY HALF the reference width -- measured ratio
+    1.998x, and our DGFF at expansion E is bit-identical to upstream's
+    FeedForward at E/2.
+
+    `full_width=True` restores upstream's width exactly.  It is NOT the default,
+    because it is a budget decision rather than a bug fix:
+
+        real Histoformer, its own default dim=48   -> 29.868 M   (measured)
+        real Histoformer at dim=30                 -> 11.786 M   (measured)
+
+    The spec cites IIRLab's "11.69 M stock Histoformer", which corresponds to
+    dim=30 with FULL-width DGFF -- not to width 36 with half-width DGFF.  Going
+    full width at our width=36 costs ~+3.3 M and lands ~19 % over the 11.29 M
+    target, so the two ways to be consistent are (a) keep half width at 36, or
+    (b) go full width and drop the backbone width toward 30.  That is a Gate-1
+    question; sweep it at B3 next to `norm` and `sft_placement`.
     """
 
-    def __init__(self, dim: int, expansion: float = 8.0 / 3.0, bias: bool = True):
+    def __init__(self, dim: int, expansion: float = 8.0 / 3.0, bias: bool = True,
+                 full_width: bool = False):
         super().__init__()
         h = _round8(dim * expansion)
         assert h % 8 == 0, h
+        if full_width:
+            h *= 2                       # upstream: project_in -> hidden*2
         self.h = h
+        self.full_width = full_width
         br = h // 8                                          # per-branch channels
         self.project_in = nn.Conv2d(dim, h, 1, bias=bias)
         self.shuffle = nn.PixelShuffle(2)
@@ -199,15 +305,70 @@ class LayerNorm2d(nn.Module):
         return self.weight[:, None, None] * x + self.bias[:, None, None]
 
 
-class HistogramTransformerBlock(nn.Module):
-    """F <- F + DHSA(LN(F));  F <- F + DGFF(LN(F))."""
+VALID_NORMS = ("layer", "instance")
 
-    def __init__(self, dim: int, num_heads: int, bins: int = 8,
-                 expansion: float = 8.0 / 3.0, bias: bool = True):
+
+def make_norm(c: int, kind: str = "layer") -> nn.Module:
+    """Normalisation for the transformer blocks.
+
+    'layer'     -- LayerNorm2d above: per-PIXEL statistics across channels.
+                   The verified default; every V1-V15 number was measured with it.
+    'instance'  -- InstanceNorm2d(affine=True): per-CHANNEL statistics across
+                   space, i.e. each image normalised by its own mean/variance.
+
+    The 'instance' option is ported from the MSDT/Rain-SVNIT variant, whose
+    argument is Day/Night illumination shift: a night frame and a day frame have
+    wildly different intensity distributions, so a norm that does not divide them
+    out spends capacity encoding "this scene is bright" instead of "this is a
+    raindrop".
+
+    BE PRECISE ABOUT WHAT THE SWAP BUYS, because the obvious version of the claim
+    is false.  LayerNorm2d is ALREADY invariant to a uniform brightness change:
+    add a constant to every channel and its per-pixel mean shifts by the same
+    constant, which cancels.  Measured -- max|delta| = 0.0 for a +0.7 offset.
+    So "InstanceNorm handles dim night scenes" is not by itself a reason.
+
+    The difference is PER-CHANNEL affine changes.  Under x'[c] = g[c]*x[c] + a[c]:
+
+        LayerNorm2d    subtracts mean_c(x), so a[c] - mean(a) SURVIVES  -> not invariant
+        InstanceNorm2d subtracts each channel's own mean and divides by its own
+                       std, so g and a both cancel                     -> invariant
+
+    That is the real day/night difference: not uniform dimming but a colour cast
+    (sodium street lighting is red-heavy and blue-starved) plus a per-channel
+    contrast change.  V16 tests exactly this distinction rather than the uniform
+    offset, which would pass for both and prove nothing.
+
+    UNMEASURED.  This is a hypothesis with a plausible mechanism, not a result.
+    It is deliberately NOT the default: flipping it would silently invalidate the
+    existing baseline and make the A/B impossible.  Sweep it at B3 alongside
+    `sft_placement`, and keep whichever wins Gate 1.
+    """
+    if kind == "layer":
+        return LayerNorm2d(c)
+    if kind == "instance":
+        # affine=True keeps the learnable per-channel scale/shift, so this is a
+        # drop-in swap for LayerNorm2d's weight/bias -- same parameter count.
+        return nn.InstanceNorm2d(c, affine=True)
+    raise ValueError(f"norm must be one of {VALID_NORMS}, got {kind!r}")
+
+
+class HistogramTransformerBlock(nn.Module):
+    """F <- F + DHSA(N(F));  F <- F + DGFF(N(F)).
+
+    Matches upstream `TransformerBlock` exactly, with one deliberate addition:
+    upstream's LayerNorm has its `weight`/`bias` COMMENTED OUT in the published
+    source, i.e. zero learnables.  `make_norm` gives us an affine norm.  Kept --
+    it is strictly more expressive and costs 2*dim.
+    """
+
+    def __init__(self, dim: int, num_heads: int,
+                 expansion: float = 8.0 / 3.0, bias: bool = True,
+                 norm: str = "layer", ffn_full_width: bool = False):
         super().__init__()
-        self.norm1, self.norm2 = LayerNorm2d(dim), LayerNorm2d(dim)
-        self.attn = DHSA(dim, num_heads, bins, bias)
-        self.ffn = DGFF(dim, expansion, bias)
+        self.norm1, self.norm2 = make_norm(dim, norm), make_norm(dim, norm)
+        self.attn = DHSA(dim, num_heads, bias)
+        self.ffn = DGFF(dim, expansion, bias, full_width=ffn_full_width)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.attn(self.norm1(x))

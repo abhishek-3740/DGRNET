@@ -1,8 +1,21 @@
 # DGRNet — Phase A Progress Log
 
-**Status: PHASE A + PHASE B COMPLETE, CPU-VERIFIED ON REAL DATA.
-11/11 suites, 307 checks, 0 failures. Blocked only on GPU provisioning —
-see [Session Sign-Off](#session-sign-off--13-august-2026).**
+**Status: PHASE A + PHASE B COMPLETE, CPU-VERIFIED ON REAL DATA, AND THE BLOCKS
+ARE NOW VERIFIED AGAINST THE UPSTREAM Histoformer / NAFNet SOURCES.
+13/13 suites, 0 failures — see [V17](#v17--verified-against-the-real-histoformer--nafnet-repos-14-august-2026).
+Blocked only on GPU provisioning.**
+
+> **Read V17 before trusting any earlier entry in this log.** The ladder was
+> 12/12 green while DHSA carried 853,488 params of a module the reference does
+> not have, never undid its spatial sort, used a bin mechanism upstream does not
+> have, and used the wrong softmax. Every check below V17 is *structural* —
+> shapes, finiteness, divisibility, dtype — and a block that is wrong but
+> self-consistent passes all of them. **Param count is now 10,132,701, not
+> 10,986,189, and the DHSA described in earlier entries no longer exists.**
+
+**Unfamiliar notation?** Every acronym used anywhere in this project is defined in
+plain English in
+[`ARCHITECTURE_SPEC.md` §0.0 Glossary](./ARCHITECTURE_SPEC.md#00-glossary--every-acronym-in-this-document-in-plain-english).
 
 Working dir: `C:\Users\rajak\Desktop\DGRNet` · 3,358 LOC across 30 modules + 8 test suites
 Interpreter: **`C:\Users\rajak\anaconda3\python.exe`** — the `python` on PATH is the
@@ -597,7 +610,269 @@ right, not that the model is good.
 
 ---
 
+# V17 — verified against the real Histoformer / NAFNet repos, 14 August 2026
+
+`tests/test_v17_reference_equivalence.py` loads the upstream clones, copies
+weights across, and diffs tensors. **30 checks, 0 failures.** Every other suite
+is structural — shapes, finiteness, bin divisibility — and a block that is wrong
+but self-consistent passes all of them. This is the only suite that could have
+caught the items below, and it did.
+
+Clones are gitignored; V17 skips cleanly (exit 0) when they are absent.
+
+### Confirmed identical — weights copied, `max|Δ| = 0.000e+00`
+
+| Module | Reference | Result |
+|---|---|---|
+| `LayerNorm2d` | `NAFNet/basicsr/models/archs/arch_util.py` | identical, `eps=1e-6` |
+| `NAFBlock` | `NAFNet_arch.py` | identical at c=36/72/144; **parameter names match**, so `load_state_dict` is direct |
+| `DGFF` | Histoformer `FeedForward` | identical — *when the reference is built at `E/2`* (see below) |
+
+### Divergences — real, now pinned by assertions
+
+**1. DGFF is exactly half the reference width.** Measured `ratio = 1.998×`
+(ours 85,200 vs reference 170,256 at dim=144, r=2.667). The reference's
+`project_in` emits `hidden_features*2`; ours emits `h`. So our block at
+expansion `E` *is* the reference at `E/2` — bit-exact, verified. The spec's
+claim to run "IIRLab's proven `r=2.667`" therefore does not reproduce their FFN.
+
+**2. DHSA carries a conv pair the reference does not have.** Upstream
+`Attention_histogram` has exactly three submodules: `qkv`, `qkv_dwconv`,
+`project_out`. The spec described that qkv conv as a separate "dynamic-range
+convolution (1×1 → 3×3 depthwise)", so we built `dr_pw`/`dr_dw` **and** our own
+`qkv_pw`/`qkv_dw` — the same pair twice. The param gap is exactly the extra
+convs (154,804 vs 132,484 at dim=144 = 22,320). Model-wide: **853,488 params,
+7.77 % of the 10,986,189 budget.**
+
+**3. The spatial pre-sort is never restored.** Upstream ends `forward` with
+`scatter(out_replace, -1, idx_w, …)` then `scatter(…, -2, idx_h, …)`. Ours sorts
+inside `_dynamic_range_conv` (`-1` then `-2`; upstream does `-2` then `-1`) and
+never undoes it. Because the block is residual, our attention output is
+spatially permuted relative to the tensor it is added to — which the reference
+explicitly avoids. Note the reference's own unsort is partly heuristic (the 1×1
+`qkv` has already mixed the halves), so the *sign* of the fix is not certain,
+but the divergence is real and unintended.
+
+**4. Bin semantics are a different mechanism.** Upstream sets
+`self.factor = num_heads` — there is no free bin count. Its rearrange
+`"b (head c) (factor hw) -> b head (c factor) hw"` folds the bin factor into the
+**channel** axis. Ours treats `bins=8` as batch-like groups with independent
+`head_dim²` attentions. Our `bins` config knob has no upstream counterpart.
+
+**5. `softmax_1`, not `softmax` — and it invalidates our padding rationale.**
+Upstream uses `exp(x) / (sum(exp(x)) + 1)`. Verified: an all-zero row gives
+`1/(n+1) = 0.2` and rows sum to `0.8 < 1`. Combined with
+`F.pad(..., 'constant', 0)`, **upstream's sequence padding cannot produce NaN**.
+So the spec's justification for pad-to-32 — "sequence padding drags in the
+`softmax([-inf,…]) = NaN` path" — describes a masking approach upstream does not
+use. Pad-to-32 is not wrong; its stated reason is.
+
+**6. Histoformer's LayerNorm has zero learnable parameters.** `weight` and
+`bias` are **commented out** in the upstream source. We use NAFNet's affine
+`LayerNorm2d` (288 params at dim=144) inside a Histoformer block. Both normalise
+over the channel axis, so the axis is right; the affine is an addition.
+
+### Where ours is better, kept deliberately
+
+- `stable=True` + fp32 sort. Upstream has neither. Reasons unchanged
+  (checkpoint-recompute determinism; bf16 collapsing 147 k values to ~1.3 k).
+- **We do not mutate the input.** Upstream does: `x[:,:c//2] = x_sort` writes
+  into the caller's tensor (measured `max|Δ| = 6.752`). V17 asserts ours stays
+  clean.
+- Upstream `Attention_histogram.normalize()` is dead code — defined, never
+  called. Recorded so nobody "restores" it later.
+
+### Fixed — DHSA rewritten, 14 August 2026
+
+Items 2–5 were one coherent rewrite of `DHSA`, done together because they are
+the same block. Submodule names now match upstream (`qkv`, `qkv_dwconv`,
+`project_out`), so the state dict transfers with no mapping table.
+
+**DHSA is now numerically identical to upstream.** With the same sort kernel
+forced into both:
+
+```
+DHSA dim= 36 h=1: max|delta| = 1.788e-07
+DHSA dim=144 h=4: max|delta| = 7.451e-08
+DHSA dim=288 h=8: max|delta| = 3.725e-08
+```
+
+The one remaining difference is our deliberate `stable=True`. On **tied** values
+it returns a different permutation than upstream's unstable sort, and `idx`
+drives both the gather and the unsort — so the outputs then diverge by ~4e-4.
+Measured cause: **one tied value in 36,864**. That single swap is the concrete
+argument for requirement (ii): under gradient checkpointing an unstable sort can
+pick differently on recompute, and gradients would be computed against a
+different ordering than the forward used.
+
+**Parameter budget: 10,986,189 → 10,133,701** (−853,488, exactly the deleted
+`dr_pw`/`dr_dw`).
+
+Item 1 (DGFF width) became `ffn_full_width`, defaulting **off**:
+`false` → 10,133,701 · `true` → 13,441,053. V17 proves `full_width=True`
+reproduces upstream's `FeedForward` bit-exactly. Item 6 (affine LayerNorm) kept
+as an improvement over upstream's zero-learnable norm.
+
+### Two of my own errors that V12 caught, recorded
+
+1. I "corrected" the pad-to-32 rationale to say padding to 8 would also satisfy
+   the attention's divisibility. **Wrong.** Measured: at pad=8, factors 2, 4 and
+   8 all fail (129×193 → 136×200 → 17×25 at level 3, HW=425); only factor 1
+   survives. Pad-to-32 **is** load-bearing for the attention. The original spec
+   claim was right in substance; only its NaN-path justification was wrong.
+2. I added `assert (dim // num_heads) % 2 == 0` to the new `DHSA.__init__`,
+   reasoning the `c//2` split had to stay head-aligned. It does not — that split
+   feeds the per-channel spatial sort, which knows nothing about heads — and
+   upstream has no such constraint. It rejected `dim=36, heads=4`. Removed.
+
+The `bins` hyperparameter is gone repo-wide (model, YAML, V12, V16, Phase B):
+upstream has no such knob, the factor **is** `num_heads`.
+
+### CPU training run on real data — 14 August 2026
+
+First end-to-end training of the corrected architecture. Stage 0 (40 steps,
+34.8 s) → Stage 1 (200 steps @ 64 px, batch 2, 1934 s, **9.67 s/step** on CPU),
+on `Dataset/Night_RainDrop_Train` — 82 triplets, 2 scenes, split by scene into
+42 train / 40 val.
+
+**Validation — EMA weights, no TTA, held-out scene, full 480×720 frames:**
+
+| step | PSNR(Y) | SSIM(Y) | Score |
+|---|---|---|---|
+| 50 | 23.5326 | 0.7305 | 30.8380 |
+| 100 | 23.6024 | 0.7331 | 30.9335 |
+| 150 | 23.6486 | 0.7350 | 30.9989 |
+| 200 | 23.6632 | 0.7356 | 31.0190 |
+
+Monotonic at every checkpoint: **+0.13 dB PSNR, +0.005 SSIM, +0.18 score.**
+
+Health: 200/200 steps · EMA once per optimizer step · **0 dead gradients** ·
+**0 non-finite weights** · 154 DHSA tensors trainable · Stage 0 → Stage 1
+checkpoint handoff clean (model *and* EMA shadow re-seeded).
+
+**The training loss is noisy and does NOT descend cleanly**
+(0.2665 → 0.2296 → 0.2581 → 0.2245 → 0.2343 → 0.2400 → 0.2723 → 0.2445; step 175
+is the worst `char` of the run at the second-lowest LR). That is 42 frames from a
+*single scene* at batch 2 — per-batch variance dominates and the cosine LR
+anneals to 1e-6 over 200 steps, freezing at a random point in that noise. The
+`ssim` term rising is the perceptual ramp, not a regression. `mask` sits at ~1.63
+because Φ_M is on `lr × 0.1` and had 40 Stage-0 steps.
+
+**Trust the validation trend here, not the loss curve** — validation is
+EMA-smoothed over the whole run, the loss is one noisy micro-batch.
+
+**This establishes nothing about accuracy.** 23.66 dB on one held-out scene at
+200 steps is not comparable to anything; Gate 1 is 26.5 dB after 200 k steps at
+128→256 px on the full dataset. LPIPS was disabled (no AlexNet download), so the
+score is inflated relative to a leaderboard number. What it *does* establish:
+the V17-corrected architecture trains end to end on real data with no NaNs and
+no dead paths, and the validation pass produces a real challenge score that
+moves the right way.
+
+### Budget check restated
+
+`11.29 M` is now asserted as a **ceiling**, not a ±5 % band. The old band failed
+the model *for getting smaller*. V17 also measured where the spec's "11.69 M
+stock Histoformer" actually comes from: Histoformer's own default (dim=48) is
+**29.868 M**; 11.786 M corresponds to **dim=30 with full-width DGFF**. Our
+10.13 M at width 36 with half-width DGFF is a different allocation, not that one.
+
+---
+
+# Ported from MSDT/Rain-SVNIT — 14 August 2026
+
+Two things were taken from the `MSDT-20260814T125747Z-1-001/` variant. Nothing
+else from it was adopted; see the review notes at the end of this section.
+
+### 1. `norm: instance` — illumination-robust normalisation (config option)
+
+`models/blocks/htb.py::make_norm` selects `LayerNorm2d` (default) or
+`nn.InstanceNorm2d(affine=True)` for the **encoder and latent HTBs only**.
+Threaded through `DGRNet(norm=...)` and `configs/dgrnet_base.yaml`.
+Identical parameter count either way — **total stays 10,986,189**.
+
+**The stated rationale for this change is wrong, and the corrected version is
+narrower.** MSDT's README argues InstanceNorm handles Day/Night because night
+frames are dark. But `LayerNorm2d` is *already* invariant to a uniform
+brightness change — its per-pixel mean shifts by the same constant and cancels.
+Measured: `max|Δ| = 0.000001` for a `+0.7` offset, for **both** norms.
+
+What actually differs is **per-channel** affine change. Under
+`x'[c] = g[c]·x[c] + a[c]`:
+
+| | uniform `x + 0.7` | per-channel `g[c]·x + a[c]` |
+|---|---|---|
+| `LayerNorm2d` | invariant (Δ = 1e-6) | **not** invariant (Δ = 2.587) |
+| `InstanceNorm2d` | invariant (Δ = 1e-6) | invariant (Δ = 0.0003) |
+
+That is the real day/night difference — colour cast (sodium lighting is
+red-heavy, blue-starved) plus per-channel contrast, not uniform dimming. V16
+tests exactly that distinction; a test using a uniform offset passes for both
+norms and proves nothing.
+
+**Default is `layer`, deliberately.** Flipping it would invalidate the existing
+baseline and make the A/B impossible. Sweep at B3 next to `sft_placement`.
+Not applied to the NAFBlock decoder: there the same operation removes the
+absolute intensity the reconstruction must reproduce, downstream of the global
+residual that is the only path carrying it. MSDT applies it decoder-side, but
+its decoder is transformer blocks doing a different job.
+
+### 2. The validation pass — Gates 1 and 2 now have something behind them
+
+**`_train_curriculum` imported `evaluate` and never called it.** There was no
+validation loop at all, so Gate 1 (`PSNR ≥ 26.5 dB`, the checkpoint that decides
+whether ~8 days of further compute are worth spending) had no code to measure it.
+
+- `train/engine.py::validate` — per-image mean PSNR(Y)/SSIM(Y)/LPIPS and
+  `Score = PSNR + 10·SSIM − 5·LPIPS`, via the existing `eval/metrics.py`
+  (already more protocol-correct than MSDT's: studio-swing BT.601 luma and a
+  `'valid'`-window SSIM, the MATLAB/basicsr convention).
+- Runs on **`eng.ema.shadow`, not the live model** — both gates are specified
+  "EMA weights, no TTA". Asserts `batch_size == 1`; averaging per-batch means
+  over ragged batches weights the short final batch like a full one.
+- Saves `{stage}_best.pth` on every improvement; validates once more at the end.
+- LPIPS is constructed **and smoke-tested at start-up**, not at the first
+  validation 5 k steps in. If it cannot be built, one loud warning and
+  `lpips = 0` — wrong-but-known rather than a four-day run dying at step 5000.
+
+### 3. Scene-level train/val split (`RaindropClarity(split=...)`)
+
+There was no split at all — `roots` was both. Splitting **by scene, never by
+frame**: consecutive frames of one scene are near-duplicates, so a frame-level
+val set is mostly images whose neighbours were trained on and every gate reads
+high. Deterministic from `seed`, so the train and val instances partition the
+same scene list without communicating. Runs before `limit`, or a small dry-run
+limit leaves the val side empty. `build_dataset` now passes `split="train"`
+unless an explicit `val_roots` was given.
+
+### 4. Pre-existing bug found while wiring this up
+
+`_train_curriculum` loaded `ckpt_in` into `model` **after** `Engine.__init__` had
+already deepcopied it into `ema.shadow` — so the EMA copy kept the *random* init
+and the Stage-0 warm start existed only in the live model. EMA's warm-up decay
+pulled it back within a few hundred steps, which is why it never looked broken.
+Now re-seeded explicitly. This matters more than it did before: `validate` reads
+the shadow.
+
+### Not adopted from MSDT, and why
+
+Its multi-patch branch runs `Encoder[2]` four times at H/2×W/2 (**16× the tokens
+of its own backbone pass**) and `Encoder[1]` at 4×, then bilinearly downsamples
+the result into the backbone — which is why it costs 67 min/epoch on two GPUs.
+It also shares those encoder weights between two unrelated input distributions,
+and discards `Blur/` entirely (`dataset_clarity.py:60`, "Blur excluded"), which
+is the signal this whole architecture is built around. Its README also diverges
+from its code in three material ways (pair count, the SSIM loss term it claims to
+add, the sampler), so do not read it as a description of what runs.
+
+---
+
 # Session Sign-Off — 13 August 2026
+
+> **SUPERSEDED 14 Aug 2026.** The model described below no longer exists: V17
+> rewrote DHSA against the upstream source and the count is now **10,132,701**,
+> not 10,986,189. The ladder is **13/13** (V16 and V17 added). Kept verbatim as
+> the record of a state that looked fully verified and was not.
 
 **All Phase A and Phase B scripts are written, verified, and dry-run on real CPU
 data (72 checks passed). The codebase is ready for full-scale GPU execution.**

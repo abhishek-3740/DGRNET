@@ -1,0 +1,118 @@
+# =====================================================================
+#  DGRNet -- LAPTOP config, Day_RainDrop_Train only
+# =====================================================================
+# This is the config to use if you are following TRAINING_GUIDE.md.
+#
+# It differs from dgrnet_base.yaml in four ways, all of them because a laptop
+# is not an A100:
+#   1. `roots` points at Day, not Night.
+#   2. The Stage-1 curriculum is ~8x shorter and tops out at 192 px, not 256.
+#   3. `ckpt_every` is 250, not 5000 -- so an interruption costs minutes, not hours.
+#   4. `micro_batch`/`accum` are sized for 6-8 GB of VRAM.
+#
+# EVERY number you may need to change is marked  # <-- TUNE
+# =====================================================================
+
+seed: 42
+out: runs/day_laptop
+
+# ---- data -------------------------------------------------------------
+use_fixtures: false
+mask_scale_cache: runs/day_laptop/mask_scales.json
+workers: 2                # <-- TUNE  0 if you hit "broken pipe"/worker crashes
+
+# Drop -> x~ (input) | Blur -> x0 (intermediate) | Clear -> b0 (target).
+# All three folders are REQUIRED. Do not point blur_dir at Clear -- see
+# ARCHITECTURE_SPEC.md §0.0 and the README for why that silently ruins the mask.
+roots:
+  - {name: day, path: Dataset/Day_RainDrop_Train, drop_dir: Drop, blur_dir: Blur, clear_dir: Clear}
+
+# ---- model ------------------------------------------------------------
+# Do not change these unless you know why. width/blocks/heads define the
+# 10.13 M architecture that tests/test_v17_* verifies against upstream.
+model:
+  width: 36
+  enc_blocks: [4, 4, 6]
+  latent_blocks: 8
+  dec_blocks: [6, 4, 4]
+  heads: [1, 2, 4, 8]
+  ffn_expansion: 2.6667
+  ffn_full_width: false
+  sft_placement: both
+  grounding_width: 16
+  crude_skip: true
+  use_checkpoint: true    # <-- TUNE  keep true on a laptop; it is the single
+                          # biggest VRAM saving (~30% slower, ~40% less memory)
+  norm: layer             # 'layer' | 'instance' -- see htb.py
+
+# ---- precision --------------------------------------------------------
+amp: true
+amp_dtype: fp16           # <-- TUNE  fp16 for GTX 16xx / RTX 20xx.
+                          # bf16 for RTX 30xx/40xx/50xx and newer. bf16 on an
+                          # older card is emulated and SLOWER than no AMP at all.
+
+# ---- loss (spec §2) ---------------------------------------------------
+loss:
+  w_char: 1.00
+  w_log:  0.05
+  w_ssim: 0.10
+  w_fft:  0.01
+  w_lpips: 0.10
+  w_corr:  0.05
+  w_aux:   0.30
+  w_mask:  0.10
+  w_mask_late: 0.02
+  mask_decay_step: 5000   # scaled down with the shorter curriculum
+  ramp_start: 5000
+  ramp_end:   9000
+  use_lpips: false        # Stage 2 only; costs VRAM and time
+
+# ---- Stage 0: grounding warm-up ---------------------------------------
+steps: 2000               # <-- TUNE  (base config uses 10000)
+micro_batch: 4            # <-- TUNE  Stage 0 only trains the tiny Phi_M branch
+
+# ---- Stage 1 curriculum -----------------------------------------------
+# until_step is CUMULATIVE. patch must be a multiple of 32.
+# effective batch = micro_batch * accum -- keep it >= 8.
+# If you OOM: halve micro_batch and DOUBLE accum. Never lower patch to fix OOM.
+stage1_curriculum:                                              # <-- TUNE
+  - {until_step: 12000, patch: 128, micro_batch: 4, accum: 4}   # effective 16
+  - {until_step: 20000, patch: 160, micro_batch: 2, accum: 4}   # effective 8
+  - {until_step: 25000, patch: 192, micro_batch: 1, accum: 8}   # effective 8
+
+# ---- Stage 2 curriculum (only after Stage 1 clears its gate) ----------
+stage2_curriculum:                                              # <-- TUNE
+  - {until_step: 8000, patch: 256, micro_batch: 1, accum: 8}
+
+lr:  3.0e-4               # Stage 1 peak LR
+lr2: 1.0e-4               # Stage 2 peak LR
+restart_period: 2000
+
+# ---- checkpointing & resume -------------------------------------------
+resume: true              # re-running the same command CONTINUES. Set false
+                          # only if you want to wipe and start over.
+ckpt_every: 250           # <-- TUNE  lower = less lost on a crash, more disk I/O
+log_every: 25
+
+# ---- validation (this is what the gates are read off) -----------------
+val_every: 1000           # <-- TUNE
+val_frac: 0.08            # fraction of SCENES held out (never frames -- frames
+                          # from one scene are near-duplicates and would leak)
+val_lpips: true           # downloads AlexNet (~10 MB) on first run
+val_limit: null
+val_max_batches: 40       # <-- TUNE  cap per validation pass; full frames are
+                          # slow. null = use the whole held-out split.
+
+stage0_ckpt: runs/day_laptop/stage0.pth
+stage1_ckpt: runs/day_laptop/stage1_final.pth
+init_from_ema: true
+
+# ---- inference --------------------------------------------------------
+inference:
+  tta: true
+  scales: [1.0, 0.8, 1.2]
+  reduce: median
+  tau_v: 0.01
+  adapt_steps: 300
+  adapt_lr: 1.0e-5
+  adapt_micro_batch: 1

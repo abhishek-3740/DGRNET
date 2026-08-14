@@ -109,10 +109,13 @@ def run(verbose: bool = True) -> bool:
     _c(9, "gradient checkpointing path constructs and runs",
        torch.isfinite(m_ck(batch["x_tilde"])["out"]).all().item())
 
-    # 10 -- parameter count
+    # 10 -- parameter count.  11.29 M is a CEILING, not a figure to hit: V17
+    # deleted 853,488 params of duplicated dynamic-range conv (10.986 -> 10.133 M)
+    # and the old +/-5% band failed the model FOR GETTING SMALLER.  The floor
+    # only catches a model accidentally gutted to a stub.
     n = sum(p.numel() for p in model.parameters())
-    _c(10, "parameter count ~= 11.29 M", abs(n - 11.29e6) / 11.29e6 < 0.05,
-       f"{n:,} ({n / 1e6:.3f} M)")
+    _c(10, "parameter count under the 11.29 M ceiling (and >= 9 M)",
+       9.0e6 <= n <= 11.29e6, f"{n:,} ({n / 1e6:.3f} M)")
 
     # 11 -- DHSA permutation bit-identical across 20 forwards
     x = torch.rand(1, 36, 32, 32)
@@ -127,17 +130,21 @@ def run(verbose: bool = True) -> bool:
     _c(12, "sort runs in fp32 regardless of AMP", sv.dtype == torch.float32,
        f"dtype={sv.dtype}; bf16 would tie {100 * (1 - ubf / xf.numel()):.1f}% of values")
 
-    # 13 -- HW % bins == 0 at all four levels.
-    # `bins` is read off the model, never hard-coded: a config change to
-    # bins=16 must re-test the property, not silently keep testing bins=8.
-    bins = model.encoders[0][0].attn.bins
+    # 13 -- HW % factor == 0 at all four levels.
+    # V17 removed the free `bins` knob (upstream Histoformer has none; the bin
+    # factor IS num_heads).  Every level is checked with ITS OWN head count,
+    # read off the model rather than hard-coded -- the latent runs 8 heads and is
+    # the level that fails first if the padding multiple is ever lowered.
+    factors = [lvl[0].attn.factor for lvl in model.encoders]
+    factors.append(model.latent[0].attn.factor)
     ok = True
     for (h, w) in [(64, 64), (129, 193), (720, 480), (33, 31)]:
         p, _ = pad_to_multiple(torch.rand(1, 3, h, w), 32)
         ph, pw = p.shape[-2:]
-        for lv in range(4):
-            ok &= (((ph >> lv) * (pw >> lv)) % bins == 0)
-    _c(13, f"HW % bins == 0 at all 4 levels after pad(32)", ok, f"bins = {bins}")
+        for lv, f in enumerate(factors):
+            ok &= (((ph >> lv) * (pw >> lv)) % f == 0)
+    _c(13, "HW % factor == 0 at all 4 levels after pad(32)", ok,
+       f"factors (== num_heads) = {factors}")
 
     # 14 -- SFT alignment exact, no interpolation in the path
     import inspect

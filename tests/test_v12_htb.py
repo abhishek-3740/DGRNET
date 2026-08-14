@@ -3,7 +3,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
-from dgrnet.models.blocks.htb import DHSA, DGFF, HistogramTransformerBlock, VALID_BINS
+from dgrnet.models.blocks.htb import DHSA, DGFF, HistogramTransformerBlock
 from dgrnet.data.transforms import pad_to_multiple
 
 torch.manual_seed(0)
@@ -21,7 +21,7 @@ print("\n=== A5 / V12 / V14: Histogram Transformer Block ===")
 # ---------------- shapes -------------------------------------------------
 print("\n--- shapes ---")
 for dim, heads in [(36, 1), (72, 2), (144, 4), (288, 8)]:
-    blk = HistogramTransformerBlock(dim, heads, bins=8)
+    blk = HistogramTransformerBlock(dim, heads)
     x = torch.rand(2, dim, 32, 32)
     y = blk(x)
     check(f"HTB dim={dim} heads={heads} preserves shape", y.shape == x.shape,
@@ -31,42 +31,50 @@ for dim, heads in [(36, 1), (72, 2), (144, 4), (288, 8)]:
 # ---------------- V14: bin divisibility is structural --------------------
 print("\n--- V14: bin divisibility after pad_to_multiple(32) ---")
 sizes = [(64, 64), (129, 193), (720, 480), (33, 31), (200, 100)]
-for B in VALID_BINS:
+# V17 removed the free `bins` hyperparameter -- upstream Histoformer has no such
+# knob, the bin factor IS num_heads.  The requirement is therefore
+# HW % num_heads == 0 at every level, for every head count the model uses.
+HEADS = (1, 2, 4, 8)
+for f in HEADS:
     all_ok = True
     for (h, w) in sizes:
         p, _ = pad_to_multiple(torch.rand(1, 3, h, w), 32)
         ph, pw = p.shape[-2:]
         for lv in range(4):                     # L1, L2, L3, latent
-            hw = (ph >> lv) * (pw >> lv)
-            all_ok &= (hw % B == 0)
-    check(f"bins={B}: HW % B == 0 at all 4 levels for all test sizes", all_ok)
+            all_ok &= (((ph >> lv) * (pw >> lv)) % f == 0)
+    check(f"factor={f}: HW % factor == 0 at all 4 levels for all test sizes", all_ok)
 
-# the failure the spec warns about: padding to 8 breaks every bin count
-bad = []
-for B in VALID_BINS:
-    ok = True
+# Pad-to-32 is load-bearing for the ATTENTION, not merely for the three
+# downsamples.  Measured here rather than asserted from memory: at pad=8 the
+# latent level lands on odd extents (e.g. 129x193 -> 136x200 -> 17x25 at level 3,
+# HW=425) and every head count above 1 fails.
+broken = []
+for f in HEADS:
     for (h, w) in sizes:
         p, _ = pad_to_multiple(torch.rand(1, 3, h, w), 8)
         ph, pw = p.shape[-2:]
         for lv in range(4):
-            ok &= (((ph >> lv) * (pw >> lv)) % B == 0)
-    if ok:
-        bad.append(B)
-check("padding to 8 (not 32) breaks EVERY bin count, as measured", bad == [],
-      f"bins that would work at pad=8: {bad}")
+            if ((ph >> lv) * (pw >> lv)) % f:
+                broken.append(f)
+                break
+        if f in broken:
+            break
+check("pad=8 breaks HW % factor for every head count above 1",
+      sorted(set(broken)) == [2, 4, 8], f"factors that break at pad=8: "
+                                        f"{sorted(set(broken))}")
 
 # the assertion fires rather than corrupting silently
 try:
-    DHSA(36, 1, bins=8)(torch.rand(1, 36, 5, 5))     # 25 % 8 != 0
+    DHSA(36, 4)(torch.rand(1, 36, 5, 5))             # 25 % 4 != 0
     check("indivisible HW raises", False)
 except AssertionError as e:
     check("indivisible HW raises a clear AssertionError", "not divisible" in str(e))
 
 try:
-    DHSA(36, 1, bins=32)
-    check("invalid bin count rejected", False)
+    DHSA(36, 5)                                      # 36 % 5 != 0
+    check("dim not divisible by heads rejected", False)
 except AssertionError:
-    check("invalid bin count rejected at construction", True)
+    check("dim not divisible by heads rejected at construction", True)
 
 # ---------------- sort -> unsort round trip ------------------------------
 print("\n--- sort/unsort inverse (step 5 is easy to omit; nothing errors if it is) ---")
@@ -84,7 +92,7 @@ check("gather then scatter round-trips Q/K too", torch.allclose(back, q, atol=0)
 
 # ---------------- V12: sort determinism ----------------------------------
 print("\n--- V12: sort determinism (stable=True, fp32) ---")
-attn = DHSA(36, 1, bins=8).eval()
+attn = DHSA(36, 1).eval()
 x = torch.rand(1, 36, 32, 32)
 
 
@@ -142,7 +150,7 @@ for dim in (36, 72, 144, 288):
 
 # ---------------- gradients ---------------------------------------------
 print("\n--- gradient flow through the sort ---")
-blk = HistogramTransformerBlock(36, 1, bins=8)
+blk = HistogramTransformerBlock(36, 1)
 x = torch.rand(2, 36, 32, 32, requires_grad=True)
 blk(x).mean().backward()
 check("input grad non-zero + finite",

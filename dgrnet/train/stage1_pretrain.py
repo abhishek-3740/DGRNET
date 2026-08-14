@@ -20,22 +20,100 @@ from torch.utils.data import DataLoader
 
 from ..data.raindrop_clarity import FixtureDataset, RaindropClarity
 from ..data.transforms import collate
-from ..eval.metrics import evaluate
+from ..eval.metrics import LPIPSMetric
 from ..losses.composite import DGRLoss
 from ..models.dgrnet import DGRNet
-from .engine import (STAGE1_CURRICULUM, STAGE2_CURRICULUM, Engine, EngineConfig,
-                     phase_for_step, set_seed)
+from .engine import (STAGE1_CURRICULUM, STAGE2_CURRICULUM, CurriculumPhase,
+                     Engine, EngineConfig,
+                     phase_for_step, set_seed, validate)
 
 
 def build_dataset(cfg, patch: int, train: bool = True):
     if cfg.get("use_fixtures", False):
         return FixtureDataset(n=cfg.get("fixture_n", 32), size=patch)
+    # split='train' holds out the val scenes unless an explicit val_roots was
+    # given -- otherwise the held-out set is also being trained on and every
+    # gate reads high for the wrong reason.
     return RaindropClarity(roots=cfg["roots"], patch_size=patch, train=train,
                            cache_path=cfg.get("mask_scale_cache"),
-                           limit=cfg.get("limit"))       # `limit` = CPU dry-runs
+                           limit=cfg.get("limit"),       # `limit` = CPU dry-runs
+                           seed=cfg.get("seed", 42),
+                           split="all" if cfg.get("val_roots") else "train",
+                           val_frac=cfg.get("val_frac", 0.05))
+
+
+def build_val_loader(cfg, workers: int = 0):
+    """Validation loader, or None if there is nothing to validate on.
+
+    batch_size is pinned to 1 -- see engine.validate.  Full frames, no crop, no
+    augmentation (`train=False`).
+    """
+    # A `limit` in the config means "this is a dry run".  Validation must honour
+    # it or the dry run silently turns into a full pass over the val set at FULL
+    # frame size -- minutes to hours on CPU, and the exact thing that makes a
+    # 3-step smoke test look like a hang.  Explicit val_limit still wins.
+    limit = cfg.get("val_limit") or cfg.get("limit")
+    if cfg.get("use_fixtures", False):
+        # Smoke path only: fixtures have no held-out split, so this exercises the
+        # code, not the model.  Never read a gate off it.
+        ds = FixtureDataset(n=cfg.get("fixture_n", 32), size=cfg.get("val_patch", 128))
+    elif cfg.get("val_roots"):
+        ds = RaindropClarity(roots=cfg["val_roots"], train=False,
+                             cache_path=cfg.get("mask_scale_cache"), limit=limit)
+    else:
+        ds = RaindropClarity(roots=cfg["roots"], train=False,
+                             cache_path=cfg.get("mask_scale_cache"), limit=limit,
+                             seed=cfg.get("seed", 42),
+                             split="val", val_frac=cfg.get("val_frac", 0.05))
+    if len(ds) == 0:
+        print("[val] no validation samples -- validation disabled")
+        return None
+    return DataLoader(ds, batch_size=1, shuffle=False, num_workers=workers,
+                      collate_fn=collate, pin_memory=False)
+
+
+def build_lpips(cfg, device):
+    """Construct and SMOKE-TEST the LPIPS metric up front.
+
+    The weights download on first call.  Discovering a missing package or a dead
+    network 5 k steps into a four-day run -- and taking the run down with it --
+    is the failure this forecloses.  If it cannot be built we say so loudly once
+    and report the score with lpips=0, which is wrong-but-known rather than
+    silently absent.
+    """
+    if not cfg.get("val_lpips", True):
+        return None
+    m = LPIPSMetric(device)
+    try:
+        z = torch.zeros(1, 3, 64, 64, device=device)
+        m(z, z)
+        return m
+    except Exception as e:                                # noqa: BLE001
+        print(f"[val] LPIPS unavailable ({type(e).__name__}: {e})\n"
+              f"[val] scores will be reported with lpips=0 and are NOT "
+              f"comparable to the leaderboard.  Gate 2 needs this -- fix it "
+              f"before Stage 2.")
+        return None
 
 
 def loader_for(ds, micro_batch: int, workers: int = 0):
+    # A wrong dataset path is THE most likely operator error, and without this
+    # it surfaces as a bare `StopIteration` from inside the training loop --
+    # uninterpretable to a non-technical operator, and it looks like a code bug
+    # rather than a config mistake.  `drop_last=True` also silently empties the
+    # loader when 0 < len(ds) < micro_batch, which reads identically.
+    if len(ds) == 0:
+        raise RuntimeError(
+            "The dataset is EMPTY -- 0 training samples were found.\n"
+            "  * Check `roots:` in your config points at a folder that exists.\n"
+            "  * That folder must directly contain Drop/, Blur/ and Clear/.\n"
+            "  * Filenames must match across all three.\n"
+            "See TRAINING_GUIDE.md section 6.")
+    if len(ds) < micro_batch:
+        raise RuntimeError(
+            f"Only {len(ds)} samples but micro_batch={micro_batch}; with "
+            f"drop_last=True that yields ZERO batches. Lower micro_batch or "
+            f"check the dataset path. See TRAINING_GUIDE.md section 6.")
     return DataLoader(ds, batch_size=micro_batch, shuffle=True, num_workers=workers,
                       collate_fn=collate, drop_last=True, pin_memory=False)
 
@@ -62,21 +140,39 @@ def train_stage0(cfg, device="cuda"):
 
     crit = DGRLoss(w_char=0.0, w_log=0.0, w_ssim=0.0, w_fft=0.0, w_aux=0.0, w_mask=1.0)
     eng = Engine(model, crit, EngineConfig(lr=2e-4, total_steps=cfg.get("steps", 10_000),
-                                           use_checkpoint=False), device)
+                                           use_checkpoint=False, **_amp_kw(cfg)), device)
+    out_dir = cfg.get("out", ".")
+    latest = os.path.join(out_dir, "stage0_latest.pth")
+    if cfg.get("resume", True) and os.path.exists(latest):
+        eng.load_state_dict(torch.load(latest, map_location=device, weights_only=False))
+        print(f"[stage0] RESUMED from {latest} at step {eng.step:,}")
+
     dl = loader_for(build_dataset(cfg, 128), cfg.get("micro_batch", 16),
                     cfg.get("workers", 0))
     steps = cfg.get("steps", 10_000)
     it = iter(dl)
-    while eng.step < steps:
-        try:
-            batch = next(it)
-        except StopIteration:
-            it = iter(dl); batch = next(it)
-        terms, stepped = eng.train_micro_batch(batch, accum=1)
-        if stepped and eng.step % 100 == 0:
-            print(f"[stage0] {eng.step}/{steps} mask={terms.get('mask', 0):.4f}")
-    model.grounding_only = False          # the saved model is a full DGRNet
-    torch.save(eng.state_dict(), os.path.join(cfg.get("out", "."), "stage0.pth"))
+
+    def finish():
+        model.grounding_only = False      # the saved model is a full DGRNet
+        torch.save(eng.state_dict(), os.path.join(out_dir, "stage0.pth"))
+
+    try:
+        while eng.step < steps:
+            try:
+                batch = next(it)
+            except StopIteration:
+                it = iter(dl); batch = next(it)
+            terms, stepped = eng.train_micro_batch(batch, accum=1)
+            if stepped and eng.step % 100 == 0:
+                print(f"[stage0] {eng.step}/{steps} mask={terms.get('mask', 0):.4f}")
+            if stepped and eng.step % cfg.get("ckpt_every", 5000) == 0:
+                torch.save(eng.state_dict(), latest)
+    except KeyboardInterrupt:
+        torch.save(eng.state_dict(), latest)
+        print(f"\n[stage0] interrupted at step {eng.step:,} -- saved to "
+              f"stage0_latest.pth. Re-run the SAME command to continue.")
+        return eng
+    finish()
     return eng
 
 
@@ -88,11 +184,25 @@ def _train_curriculum(cfg, curriculum, device, tag, ckpt_in=None, engine_cfg=Non
     ecfg = engine_cfg or EngineConfig(total_steps=curriculum[-1].until_step)
     eng = Engine(model, crit, ecfg, device)
 
-    if ckpt_in and os.path.exists(ckpt_in):
-        sd = torch.load(ckpt_in, map_location=device)
+    # A resumable checkpoint from THIS stage always wins over the warm start from
+    # the previous one -- otherwise resuming would silently rewind to Stage 0.
+    _latest = os.path.join(cfg.get("out", "."), f"{tag}_latest.pth")
+    _will_resume = cfg.get("resume", True) and os.path.exists(_latest)
+
+    if ckpt_in and os.path.exists(ckpt_in) and not _will_resume:
+        sd = torch.load(ckpt_in, map_location=device, weights_only=False)
         model.load_state_dict(sd["ema"]["shadow"] if cfg.get("init_from_ema", True)
                               else sd["model"])
-        print(f"[{tag}] initialised from {ckpt_in}")
+        # Re-seed the EMA shadow from the loaded weights.  Engine.__init__ built
+        # it by deepcopy BEFORE this load, so without this it still holds the
+        # RANDOM init: the warm start is present in the live model and absent
+        # from the shadow.  EMA's warm-up decay pulls it back within a few
+        # hundred steps, so it never looked broken -- but every checkpoint and
+        # every validation in that window reads a model that was never trained
+        # from stage0.pth at all.  validate() runs on the shadow (both gates are
+        # specified on EMA weights), which is what makes this load-bearing.
+        eng.ema.shadow.load_state_dict(model.state_dict())
+        print(f"[{tag}] initialised from {ckpt_in} (model + EMA shadow)")
     # Phi_M's 10x lower LR (spec §3 Stage 0) is a property of the OPTIMIZER, set
     # up in Engine._param_groups from cfg.grounding_lr_scale and re-applied by
     # _set_lr on every step.  The previous version assigned g["lr"] once here and
@@ -104,30 +214,89 @@ def _train_curriculum(cfg, curriculum, device, tag, ckpt_in=None, engine_cfg=Non
               f"{sum(p.numel() for p in g['params']):,} params, "
               f"lr x{g.get('lr_scale', 1.0)}")
 
+    out_dir = cfg.get("out", ".")
+    val_dl = build_val_loader(cfg, cfg.get("workers", 0))
+    val_every = int(cfg.get("val_every", 5000))
+    lpips_metric = build_lpips(cfg, device) if val_dl is not None else None
+    best = {"score": float("-inf"), "step": -1}
+
+    # ---- RESUME ------------------------------------------------------------
+    # `{tag}_latest.pth` was being WRITTEN every ckpt_every steps and never read.
+    # Any interruption -- closed lid, power loss, OOM, Ctrl-C -- threw away the
+    # whole run.  That is survivable on a rented A100 for a day; it is not
+    # survivable on a laptop over a week, which is the machine this now has to
+    # run on.  Resuming restores model, optimizer, EMA, AMP scaler AND the step
+    # counter, so the curriculum phase and LR schedule pick up exactly where they
+    # stopped rather than restarting the cosine from the top.
+    if _will_resume:
+        sd = torch.load(_latest, map_location=device, weights_only=False)
+        eng.load_state_dict(sd)
+        best.update(sd.get("best", best))
+        print(f"[{tag}] RESUMED from {_latest} at step {eng.step:,}"
+              f"  (best score so far {best['score']:.4f} at step {best['step']})")
+    elif os.path.exists(_latest):
+        print(f"[{tag}] resume: false -- {tag}_latest.pth WILL BE OVERWRITTEN")
+
+    def run_val():
+        # eng.ema.shadow, NOT eng.model: both gates are specified on EMA weights.
+        m = validate(eng.ema.shadow, val_dl, device, lpips_metric,
+                     cfg.get("val_max_batches"))
+        print(f"[{tag}] VAL step {eng.step}  psnr={m['psnr']:.4f}  "
+              f"ssim={m['ssim']:.4f}  lpips={m['lpips']:.4f}  "
+              f"score={m['score']:.4f}  (n={m['n']})")
+        if m["score"] > best["score"]:
+            best.update(m, step=eng.step)
+            torch.save(eng.state_dict(), os.path.join(out_dir, f"{tag}_best.pth"))
+            print(f"[{tag}] new best score {m['score']:.4f} -> {tag}_best.pth")
+
+    def save_latest():
+        # `best` rides along in the checkpoint.  Without it, a resume restarts
+        # best.score at -inf and the first validation -- however bad -- overwrites
+        # {tag}_best.pth, destroying the best model of the run.
+        torch.save({**eng.state_dict(), "best": best},
+                   os.path.join(out_dir, f"{tag}_latest.pth"))
+
     total = curriculum[-1].until_step
-    ph = phase_for_step(0, curriculum)
+    # phase_for_step(eng.step, ...) not (0, ...): on resume the curriculum must
+    # start at the phase the run was actually in, not back at the first one.
+    ph = phase_for_step(eng.step, curriculum)
     dl = loader_for(build_dataset(cfg, ph.patch), ph.micro_batch, cfg.get("workers", 0))
     it = iter(dl)
-    while eng.step < total:
-        new_ph = phase_for_step(eng.step, curriculum)
-        if new_ph is not ph:
-            ph = new_ph
-            print(f"[{tag}] curriculum -> patch {ph.patch}, micro {ph.micro_batch}, "
-                  f"accum {ph.accum} (effective {ph.effective_batch})")
-            dl = loader_for(build_dataset(cfg, ph.patch), ph.micro_batch, cfg.get("workers", 0))
-            it = iter(dl)
-        try:
-            batch = next(it)
-        except StopIteration:
-            it = iter(dl); batch = next(it)
-        terms, stepped = eng.train_micro_batch(batch, accum=ph.accum)
-        if stepped and eng.step % ecfg.log_every == 0:
-            msg = "  ".join(f"{k}={v:.4f}" for k, v in terms.items()
-                            if k in ("total", "char", "log", "ssim", "fft", "aux", "mask"))
-            print(f"[{tag}] {eng.step}/{total} lr={eng.lr_at(eng.step):.2e}  {msg}")
-        if stepped and eng.step % cfg.get("ckpt_every", 5000) == 0:
-            torch.save(eng.state_dict(), os.path.join(cfg.get("out", "."), f"{tag}_latest.pth"))
-    torch.save(eng.state_dict(), os.path.join(cfg.get("out", "."), f"{tag}_final.pth"))
+    try:
+        while eng.step < total:
+            new_ph = phase_for_step(eng.step, curriculum)
+            if new_ph is not ph:
+                ph = new_ph
+                print(f"[{tag}] curriculum -> patch {ph.patch}, micro {ph.micro_batch}, "
+                      f"accum {ph.accum} (effective {ph.effective_batch})")
+                dl = loader_for(build_dataset(cfg, ph.patch), ph.micro_batch, cfg.get("workers", 0))
+                it = iter(dl)
+            try:
+                batch = next(it)
+            except StopIteration:
+                it = iter(dl); batch = next(it)
+            terms, stepped = eng.train_micro_batch(batch, accum=ph.accum)
+            if stepped and eng.step % ecfg.log_every == 0:
+                msg = "  ".join(f"{k}={v:.4f}" for k, v in terms.items()
+                                if k in ("total", "char", "log", "ssim", "fft", "aux", "mask"))
+                print(f"[{tag}] {eng.step}/{total} lr={eng.lr_at(eng.step):.2e}  {msg}")
+            if stepped and eng.step % cfg.get("ckpt_every", 5000) == 0:
+                save_latest()
+            if stepped and val_dl is not None and eng.step % val_every == 0:
+                run_val()
+    except KeyboardInterrupt:
+        # Ctrl-C is a NORMAL way to stop a laptop run, not a crash.  Without this
+        # the operator loses everything back to the last ckpt_every boundary.
+        save_latest()
+        print(f"\n[{tag}] interrupted at step {eng.step:,} -- saved to "
+              f"{tag}_latest.pth. Re-run the SAME command to continue.")
+        return eng
+    torch.save(eng.state_dict(), os.path.join(out_dir, f"{tag}_final.pth"))
+    if val_dl is not None:
+        run_val()                                   # always score the final state
+        print(f"[{tag}] BEST score {best['score']:.4f} at step {best['step']}  "
+              f"(psnr={best['psnr']:.4f} ssim={best['ssim']:.4f} "
+              f"lpips={best['lpips']:.4f}) -> {tag}_best.pth")
     return eng
 
 
@@ -137,25 +306,68 @@ def _ckpt_flag(cfg, default: bool = True) -> bool:
     return bool(cfg.get("model", {}).get("use_checkpoint", default))
 
 
+def curriculum_from(cfg, key: str, default):
+    """Curriculum from the YAML, or the production default.
+
+    A laptop cannot run the 200 k-step / 256 px production curriculum, and the
+    operator must not have to edit engine.py to change it -- editing source is
+    how a config change becomes a silent bug.  YAML form::
+
+        stage1_curriculum:
+          - {until_step: 30000, patch: 128, micro_batch: 4, accum: 4}
+    """
+    spec = cfg.get(key)
+    if not spec:
+        return default
+    cur = [CurriculumPhase(**p) for p in spec]
+    assert all(b.until_step > a.until_step for a, b in zip(cur, cur[1:])), (
+        f"{key}: until_step must increase; got "
+        f"{[p.until_step for p in cur]}")
+    return cur
+
+
+def _amp_kw(cfg) -> dict:
+    """AMP settings from the YAML.
+
+    `amp_dtype` matters on a laptop: bf16 needs Ampere (RTX 30-series) or newer.
+    On a GTX 16-series or RTX 20-series it is emulated and SLOWER than fp32, so
+    those cards want fp16.  The engine's GradScaler switches itself on for fp16
+    and off for bf16 automatically.
+    """
+    kw = {}
+    if "amp" in cfg:
+        kw["amp"] = bool(cfg["amp"])
+    if "amp_dtype" in cfg:
+        assert cfg["amp_dtype"] in ("bf16", "fp16"), cfg["amp_dtype"]
+        kw["amp_dtype"] = cfg["amp_dtype"]
+    return kw
+
+
 def train_stage1(cfg, device="cuda"):
+    cur = curriculum_from(cfg, "stage1_curriculum", STAGE1_CURRICULUM)
     return _train_curriculum(
-        cfg, STAGE1_CURRICULUM, device, "stage1",
+        cfg, cur, device, "stage1",
         ckpt_in=cfg.get("stage0_ckpt"),
         # grounding_lr_scale=0.1: Phi_M enters joint training at LR/10 so the
         # warm-started mask is refined, not overwritten (spec §3 Stage 0).
-        engine_cfg=EngineConfig(lr=3e-4, total_steps=200_000,
+        engine_cfg=EngineConfig(lr=cfg.get("lr", 3e-4),
+                                total_steps=cur[-1].until_step,
                                 use_checkpoint=_ckpt_flag(cfg),
-                                grounding_lr_scale=0.1))
+                                log_every=cfg.get("log_every", 100),
+                                grounding_lr_scale=0.1, **_amp_kw(cfg)))
 
 
 def train_stage2(cfg, device="cuda"):
+    cur = curriculum_from(cfg, "stage2_curriculum", STAGE2_CURRICULUM)
     return _train_curriculum(
-        cfg, STAGE2_CURRICULUM, device, "stage2",
+        cfg, cur, device, "stage2",
         ckpt_in=cfg.get("stage1_ckpt"),
         # Stage 2 is fully joint: by now Phi_M has trained alongside the backbone
         # for 200 k steps and has no privileged status left to protect.
-        engine_cfg=EngineConfig(lr=1e-4, total_steps=100_000, restart_period=25_000,
-                                use_checkpoint=_ckpt_flag(cfg)))
+        engine_cfg=EngineConfig(lr=cfg.get("lr2", 1e-4), total_steps=cur[-1].until_step,
+                                restart_period=cfg.get("restart_period", 25_000),
+                                log_every=cfg.get("log_every", 100),
+                                use_checkpoint=_ckpt_flag(cfg), **_amp_kw(cfg)))
 
 
 # --------------------------------------------------------------------------

@@ -50,3 +50,11 @@ env/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---- reference clones (V17 equivalence suite) --------------------------
+# Read-only upstream sources, cloned for tests/test_v17_reference_equivalence.py.
+# V17 skips cleanly when they are absent, so they are never a build dependency.
+#   git clone https://github.com/sunshangquan/Histoformer
+#   git clone https://github.com/megvii-research/NAFNet
+Histoformer/
+NAFNet/

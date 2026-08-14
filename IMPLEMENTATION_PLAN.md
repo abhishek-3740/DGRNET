@@ -1,6 +1,9 @@
 # DGRNet — Implementation Plan
 
 **Implements:** [`ARCHITECTURE_SPEC.md`](./ARCHITECTURE_SPEC.md) v1.0
+**Unfamiliar notation?** Every acronym in this file (DHSA, DGFF, SFT, BHR/FHR,
+EMA, HTB, LPIPS, …) is defined in plain English in
+[`ARCHITECTURE_SPEC.md` §0.0 Glossary](./ARCHITECTURE_SPEC.md#00-glossary--every-acronym-in-this-document-in-plain-english).
 **Author of record:** this plan is written for me (Claude) to execute; it is self-contained and states its own verification.
 **Date:** 13 August 2026
 
@@ -153,7 +156,7 @@ Strictly sequential. Each step ends with a runnable check; **do not start step N
 | ID | Test | Passes when |
 |---|---|---|
 | **V1** | Forward at 64, 128, 192, and **non-multiples of 8** (129×193) | output shape == input shape; no crash. Catches pad/crop and pixel-shuffle bugs. |
-| **V2** | `count_params.py` vs budget | total within ±5 % of 11.29 M; every component within ±10 % |
+| **V2** | `count_params.py` vs budget | `9 M ≤ total ≤ 11.29 M`. **A ceiling, not a band** — the old ±5 % form failed the model when V17 deleted 853,488 duplicated params (10.986 → 10.133 M) |
 | **V3** | Gate at init | `G.mean() == 0.600 ± 1e-4`, `G.std() < 1e-6` (uniform) |
 | **V4** | One backward **on the A2 fixtures — never on zeros, never on bare `randn`** | every parameter has `grad is not None`, `grad.abs().sum() > 0`, **and `grad.isfinite().all()`**. Catches dead branches, detached tensors, unused heads. |
 | **V5** | Mask normalizer on a drop-free crop | `S` clamps to 0.05; `m̃.max() < 0.1`. **Catches the noise-amplification failure that has no loss-curve signature.** |
@@ -165,9 +168,19 @@ Strictly sequential. Each step ends with a runnable check; **do not start step N
 | **V11** | Scene fusion | on a synthetic scene (static bg + one moving object + per-frame drops): background PSNR improves vs single-frame; moving object shows **no ghosting**; blend weight map is smooth (no hard seams) |
 | **V12** | **Sort determinism** — same input, 20 forward passes, fp32 and bf16 | the DHSA permutation index `d` is **bit-identical every time**. Fails if `stable=True` was forgotten or the sort leaked into autocast. This is the detector for the failure mode V9 can only catch indirectly. |
 | **V13** | **SFT spatial alignment** — forward at 129×193 and 512×512 | every `(γ_l, β_l)` matches its `F_l` **exactly** in H and W with no interpolation anywhere in the path; `assert γ.shape[-2:] == F.shape[-2:]` |
-| **V14** | **Bin divisibility** — forward at 5 random sizes after padding to 32 | `HW % B == 0` holds at all four levels; no sequence padding is ever constructed |
+| **V14** | **Divisibility** — forward at 5 sizes after padding to 32 | `HW % num_heads == 0` at all four levels; no sequence padding is ever constructed. Measured: at pad=8, factors 2/4/8 **all** fail (129×193 → 17×25 at level 3, HW=425) |
+| **V15** | Every output produced at padded resolution, then unpadded | `aux_x0` at 720×480 is not resized straight to `(H, W)` — a shape-only test cannot see this |
+| **V16** | `norm: layer\|instance` + the validation pass | `instance` is invariant to **per-channel** affine change (`layer` is not); `layer` is invariant to a uniform offset too, so a uniform-offset test proves nothing. Score == `PSNR + 10·SSIM − 5·LPIPS`, runs on the EMA shadow, `batch_size == 1` enforced, train/eval state restored, train/val scene-disjoint |
+| **V17** | **Equivalence vs the upstream repos** — weight-copy + tensor diff against `sunshangquan/Histoformer` and `megvii-research/NAFNet` | `NAFBlock`, `LayerNorm2d`, `DGFF` and `DHSA` all reproduce upstream to float noise; deliberate divergences (`stable=True`, no input mutation, shifted `softmax_1`, affine norm, half-width DGFF) each asserted explicitly. **Skips cleanly if the clones are absent.** |
 
 **Gate to Phase B: V1–V11 all green.** Burning ~$300 of GPU rental on unverified code is the failure mode this ladder exists to prevent.
+
+> **V17 exists because V1–V15 could not have caught what it caught.** Every one of
+> them is structural — shapes, finiteness, divisibility, dtype, determinism — and a
+> block that is *wrong but self-consistent* passes all of them. The ladder was
+> 12/12 green while DHSA carried a duplicated conv pair, never undid its spatial
+> sort, used a bin mechanism upstream does not have, and used the wrong softmax.
+> **A green ladder means the code is self-consistent. Only V17 means it is right.**
 
 ---
 
@@ -175,29 +188,45 @@ Strictly sequential. Each step ends with a runnable check; **do not start step N
 
 ### 4.1 `htb.py` — DHSA (allow 4 h; this is where the project will actually get stuck)
 
-Order of operations, from Histoformer §3.2:
-1. **Dynamic-range conv:** `F₁, F₂ = split(F)`; sort `F₁` horizontally then vertically; `F = Conv3×3^d(Conv1×1(concat(F₁, F₂)))`.
-2. **Sort V and gather Q/K by V's index:** `V, d = Sort(reshape(V))`; `Q₁,K₁ = split(Gather(reshape(F_QK,1), d))`; likewise `Q₂,K₂`.
-3. **Two reshapings:** BHR → `B` bins of `HW/B` elements (global); FHR → `HW/B` bins of `B` elements (local).
-4. `A_B = softmax(Q₁K₁ᵀ/√k)V`, `A_F = softmax(Q₂K₂ᵀ/√k)V`, `A = A_B ⊙ A_F`.
-5. **Unsort** back to original spatial positions before the output 1×1.
+> **V17 (14 Aug 2026): the order of operations below was paraphrased from the
+> paper, and three of its five steps were wrong. It is superseded by
+> `dgrnet/models/blocks/htb.py::DHSA`, which is verified numerically identical to
+> `sunshangquan/Histoformer` (`max|Δ| ≤ 1.8e-07` at dim 36/144/288). Kept here
+> only as a record of what a plausible-sounding paraphrase cost.**
+>
+> | # | What this plan said | What upstream does |
+> |---|---|---|
+> | 1 | a dynamic-range conv **then** a separate qkv conv | the sort feeds `qkv`/`qkv_dwconv` **directly** — there is no second conv pair. Building both cost 853,488 params |
+> | 3 | BHR = `B` bins of `HW/B`; FHR = `HW/B` bins of `B` | both fold `factor` into the **channel** axis: one `(head_dim·factor)²` attention per head, not one per bin. `factor` **is** `num_heads` — there is no `B` |
+> | 4 | `softmax(QKᵀ/√k)` | `softmax_1` = `exp(x)/(Σexp(x)+1)`, and scaling is a learnable `temperature`, not `1/√k` |
+> | 5 | unsort ✅ | correct — but there are **two** sorts to undo, and the plan only names one. The spatial sort from step 1 must also be reversed at the very end |
+
+Order of operations, **as verified against the upstream source**:
+1. **Spatial sort:** sort the first half of the channels along `-2`, then `-1`; keep both index tensors. No convolution here.
+2. `qkv` (1×1) → `qkv_dwconv` (3×3 depthwise) → `chunk(5)` = `Q₁,K₁,Q₂,K₂,V`.
+3. **Sort V by intensity and gather Q/K by V's index:** `V, d = Sort(reshape(V))`; `Q₁,K₁,Q₂,K₂ = Gather(·, d)`.
+4. **Two reshapings of the same sorted sequence:** BHR reads `HW` as `(factor, hw)` (strided → global); FHR as `(hw, factor)` (contiguous → local). Both → `b head (c·factor) hw`.
+5. `A = A_B ⊙ A_F` with `softmax_1` and a learnable `temperature`; unsort `d`; `project_out`; **then undo the step-1 spatial sort.**
 
 Pitfalls, each of which produces plausible-looking output:
 - `d` must be **int64** and the unsort must use `scatter` with the *same* index — a `Gather`/`Gather` pair silently permutes the image.
 - Sorting is on **V's** magnitude, not Q's or K's.
-- Step 5 is easy to omit and the network still trains — to a worse optimum, with no error.
+- **Both** unsorts are easy to omit and the network still trains — to a worse optimum, with no error. Omitting the *spatial* one leaves the attention output misaligned with the residual it is added to. This is exactly what happened, and only V17 found it.
 
 **Three hard requirements, each measured:**
 
-**(i) Make bin divisibility structural — do not pad the sequence.**
-`HW` must be divisible by `B` at *every* level. Measured:
+**(i) Make divisibility structural — do not pad the sequence.**
+`HW` must be divisible by `factor` (== `num_heads`) at *every* level. Re-measured at V17 over the V12 test sizes:
 ```
-input padded to multiple of  8 → works for B ∈ {}          ← the NAFNet 2^depth convention: broken for ALL B
-input padded to multiple of 32 → works for B ∈ {4, 8, 16}
+input padded to multiple of  8 → factor 1 OK; factors 2, 4, 8 ALL fail
+                                 (129×193 → 136×200 → 17×25 at level 3, HW = 425)
+input padded to multiple of 32 → factors 1, 2, 4, 8 all OK at all four levels
 ```
-So **pad the input to a multiple of 32** (not 8) and constrain `B ∈ {4, 8, 16}`. Then no sequence padding exists, no mask is needed, and the failure cannot occur. `assert HW % B == 0` at every level so a future config change fails loudly.
+So **pad the input to a multiple of 32** (not 8). `assert HW % factor == 0` at every level so a future config change fails loudly.
 
-*Fallback only if B ≥ 32 is ever required:* build a boolean `is_pad`, set those attention scores to `-inf` before the softmax — **and guard bins that are entirely padding**, because `softmax([-inf, …]) = NaN` (verified). This is why the fallback is the fallback.
+> The conclusion is unchanged; two things around it were wrong. There is no `B ∈ {4, 8, 16}` to constrain — the knob does not exist. And the earlier note that padding "drags in the `softmax([-inf, …]) = NaN` path" describes a **masking** approach upstream does not use: it zero-pads the sequence and lets `softmax_1` absorb it, which is finite on an all-zero row. The `-inf` fallback below is therefore hypothetical, not a thing upstream ever needs.
+
+*Fallback only if a factor larger than the padding multiple is ever required:* build a boolean `is_pad`, set those attention scores to `-inf` before the softmax — **and guard bins that are entirely padding**, because `softmax([-inf, …]) = NaN` (verified). Prefer upstream's zero-pad + `softmax_1`, which has no such failure mode.
 
 **(ii) `torch.sort(..., stable=True)`, always.** The default is `stable=False`, leaving tie order unspecified. Gradient checkpointing recomputes the forward during backward; an unstable sort can return a *different* permutation on recompute, so gradients get computed against a different ordering than the forward used. Silently wrong, and **V9 is the only test that would catch it.**
 

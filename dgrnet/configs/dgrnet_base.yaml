@@ -28,11 +28,22 @@ model:
   latent_blocks: 8
   dec_blocks: [6, 4, 4]
   heads: [1, 2, 4, 8]
-  bins: 8                 # must be one of {4, 8, 16} -- see htb.py (i)
   ffn_expansion: 2.6667
+  ffn_full_width: false   # V17: upstream DGFF emits hidden*2 from project_in, we
+                          # emit hidden -- ours is EXACTLY half width (measured
+                          # 1.998x). true restores upstream's width at ~+3.3 M,
+                          # which lands ~19% over the 11.29 M target. Budget
+                          # decision, not a bug -- resolve at B3. See htb.py DGFF.
+                          # NOTE `bins` is gone: upstream has no such knob, the
+                          # bin factor IS num_heads (heads above).
   sft_placement: both     # 'enc' | 'dec' | 'both' | 'none'; resolved at B3
   grounding_width: 16
   crude_skip: true        # spec §1.2, stage 2 onward; ~7k params
+  norm: layer             # 'layer' | 'instance' -- encoder + latent HTBs only.
+                          # 'instance' = per-image InstanceNorm2d(affine=True),
+                          # ported from MSDT: divides out Day/Night brightness
+                          # before attention. UNMEASURED -- sweep at B3 against
+                          # 'layer', do not flip it blind (see blocks/htb.py).
   use_checkpoint: true    # mandatory from curriculum phase 1b; the stage
                           # entry points read THIS value (EngineConfig no
                           # longer overrides it with a hard-coded default)
@@ -53,6 +64,21 @@ loss:
   ramp_start: 30000       # perceptual terms ramp in late (PSNR is 70% of the gap)
   ramp_end:   50000
   use_lpips: false        # enable at Stage 2 only
+
+# ---- validation (Gates 1 and 2, spec §3) ------------------------------
+# Score = PSNR(Y) + 10*SSIM(Y) - 5*LPIPS, on EMA weights, no TTA -- which is how
+# both gates are specified.  Saves {stage}_best.pth on every improvement.
+val_every: 5000           # optimizer steps between validations
+val_frac: 0.05            # scene-level holdout from `roots` when val_roots is
+                          # unset.  BY SCENE, never by frame: consecutive frames
+                          # of one scene are near-duplicates, so a frame split
+                          # leaks and every gate reads high.
+val_lpips: true           # constructed and smoke-tested at start-up, not at the
+                          # first validation 5k steps into the run
+val_limit: null           # cap val samples (CPU dry-runs); null = all
+val_max_batches: null     # cap batches per validation pass; null = all
+# val_roots:              # explicit val split; overrides the val_frac holdout
+#   - {name: night, path: Dataset/Night_RainDrop_Val, drop_dir: Drop, blur_dir: Blur, clear_dir: Clear}
 
 # ---- stages -----------------------------------------------------------
 steps: 10000              # stage 0

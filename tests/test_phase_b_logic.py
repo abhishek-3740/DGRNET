@@ -27,8 +27,9 @@ from dgrnet.losses.composite import DGRLoss
 from dgrnet.models.dgrnet import DGRNet
 from dgrnet.train.engine import (STAGE1_CURRICULUM, STAGE2_CURRICULUM,
                                  CurriculumPhase, Engine, EngineConfig,
-                                 phase_for_step, set_seed)
-from dgrnet.train.stage1_pretrain import (_train_curriculum, train_stage1,
+                                 phase_for_step, set_seed, validate)
+from dgrnet.train.stage1_pretrain import (_train_curriculum, build_dataset,
+                                          build_val_loader, train_stage1,
                                           train_stage2)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,6 +53,12 @@ def base_cfg(**kw):
                    "blur_dir": "Blur", "clear_dir": "Clear"}],
         "model": {"use_checkpoint": False},
         "ckpt_every": 10_000,
+        # Validation runs on FULL frames (480x720) -- that is the protocol and
+        # it is cheap on a GPU, but it is minutes per image on CPU.  The dry run
+        # is verifying that the pass is wired up, not what it scores, so cap it
+        # at one frame.  `val_lpips` off for the same reason: the AlexNet
+        # download is not what this suite is testing.
+        "val_every": 2, "val_max_batches": 1, "val_lpips": False,
     }
     cfg.update(kw)
     return cfg
@@ -129,6 +136,22 @@ check("EMA updated exactly once per optimizer step",
 check("final checkpoint written",
       os.path.exists(os.path.join(OUT, "stage1_dry_final.pth")))
 
+# Validation is what Gate 1 is read off; if it silently never runs, the gate has
+# nothing behind it and the run looks healthy all the way to the end.
+check("validation ran and saved a best checkpoint",
+      os.path.exists(os.path.join(OUT, "stage1_dry_best.pth")))
+_val_ds = build_val_loader(base_cfg()).dataset
+_tr_ds = build_dataset(base_cfg(), 64, train=True)
+check("train and val datasets share NO scene (scene-level holdout)",
+      set(s["scene_id"] for s in _tr_ds.samples)
+      .isdisjoint(set(s["scene_id"] for s in _val_ds.samples)),
+      f"train={len(_tr_ds)} val={len(_val_ds)}")
+_m = validate(eng1.ema.shadow, build_val_loader(base_cfg()), "cpu", None, 1)
+check("validate() returns the challenge score on real full frames",
+      _m["n"] == 1 and 0.0 < _m["psnr"] < 100.0
+      and abs(_m["score"] - (_m["psnr"] + 10 * _m["ssim"] - 5 * _m["lpips"])) < 1e-9,
+      f"psnr={_m['psnr']:.3f} ssim={_m['ssim']:.4f} score={_m['score']:.3f}")
+
 lrs = [eng1.lr_at(s) for s in range(4)]
 print(f"      lr_at(0..3) = " + "  ".join(f"{v:.3e}" for v in lrs))
 check("LR schedule is monotonically decreasing (cosine, no restarts)",
@@ -202,7 +225,8 @@ check("yaml points at the real dataset, fixtures off",
       ycfg["use_fixtures"] is False
       and os.path.isdir(os.path.join(ROOT, ycfg["roots"][0]["path"])),
       ycfg["roots"][0]["path"])
-check("yaml bins is one of the valid {4,8,16}", ycfg["model"]["bins"] in (4, 8, 16))
+check("yaml has no stale `bins` knob (V17: the factor IS num_heads)",
+      "bins" not in ycfg["model"], str(sorted(ycfg["model"])))
 
 # =========================================================================
 # 2. Stage 2 -- warm restarts + the perceptual ramp

@@ -12,6 +12,12 @@ from __future__ import annotations
 import argparse, torch
 from ..models.dgrnet import DGRNet
 
+# A CEILING, not a figure to hit.  Set to sit near IIRLab's "11.69 M stock
+# Histoformer" -- which V17 measured directly from the upstream clone as
+# Histoformer at dim=30 with FULL-width DGFF (11.786 M).  Its own default
+# dim=48 config is 29.868 M, so the 11.69 M in the spec was never the stock
+# configuration.  Our 10.133 M is a different allocation: width 36, half-width
+# DGFF, plus Phi_M / SFT / gate.  Under budget is the good direction.
 TARGET = 11.29e6
 
 def report(model=None, target: float = TARGET) -> dict:
@@ -24,8 +30,8 @@ def report(model=None, target: float = TARGET) -> dict:
     print(f"  {'-'*22} {'-'*12}")
     t = rep["TOTAL"]
     print(f"  {'TOTAL':22s} {t:>12,}  ({t/1e6:7.3f} M)")
-    print(f"  {'target':22s} {int(target):>12,}  ({target/1e6:7.3f} M)   "
-          f"delta {100*(t-target)/target:+.1f}%")
+    print(f"  {'ceiling':22s} {int(target):>12,}  ({target/1e6:7.3f} M)   "
+          f"headroom {100*(target-t)/target:+.1f}%")
     print(f"\n  vs the 26.1 M Restormer it replaces: {26.1e6/t:.2f}x smaller")
     print(f"  vs the 161.9 M NTIRE 2026 pipeline:  {161.9e6/t:.1f}x smaller")
     return rep

@@ -6,7 +6,114 @@
 
 ---
 
+## 0.0 Glossary — every acronym in this document, in plain English
+
+Read this first if any line below looks like alphabet soup. Nothing here is
+simplified to the point of being wrong; it is the same claim in ordinary words.
+
+### The problem and the data
+
+| Term | Plain meaning |
+|---|---|
+| **Raindrop removal** | Take a photo shot through a wet window/lens and produce the photo you would have got through a dry one. |
+| **`x̃` (x-tilde)** | The input image: has raindrops on it. This is the only thing the model sees at test time. |
+| **`x₀` (x-zero)** | Same scene, raindrops **removed**, but the background is still out of focus. An in-between state. |
+| **`b₀` (b-zero)** | The answer: clean, sharp background. What we are trying to produce. |
+| **Triplet** | The three images above for one frame. The dataset gives all three for training. |
+| **Raindrop-focused** | The camera focused on the *drops*, so drops are sharp and the whole background is blurry. |
+| **Background-focused** | The camera focused on the *scene*, so the background is sharp and the drops are soft blobs. Here `x₀` and `b₀` are the same image. |
+| **Degradation** | Whatever ruined the image — here, drops covering pixels **and** the lens being out of focus. |
+| **Occlusion** | A drop *covering* part of the scene, hiding it. As opposed to blurring it. |
+| **Mask `M`** | A greyscale picture, same size as the input, where bright = "a raindrop is here" and dark = "clean background here". |
+
+### Network structure
+
+| Term | Plain meaning |
+|---|---|
+| **U-Net** | The standard image-to-image shape: shrink the picture step by step (encoder), then grow it back (decoder), with shortcuts connecting matching sizes. Named for the U you get when you draw it. |
+| **Encoder / decoder** | Shrinking half / growing half of the U. |
+| **Latent** | The smallest, deepest point at the bottom of the U. Most channels, fewest pixels. |
+| **Channels (`C`)** | How many numbers describe each pixel. An ordinary photo has 3 (red, green, blue); inside the network a pixel can carry 36 or 288. More channels = more capacity, more parameters. |
+| **Skip connection** | A shortcut that copies detail from the shrinking half straight across to the growing half, so fine texture is not lost at the bottom of the U. |
+| **Residual / `x + f(x)`** | Instead of predicting the output directly, predict the *change* and add it to the input. Much easier to learn, and the network starts near "do nothing". |
+| **Block** | One repeated unit of the network. We stack 22 of one kind (HTB) and 14 of another (NAFBlock). |
+| **Backbone** | The main network doing the restoration, as opposed to the small helper branch (Φ_M). |
+| **Parameter** | One learnable number. "10.1 M params" = the model has 10.1 million dials that training adjusts. |
+| **HTB** | **H**istogram **T**ransformer **B**lock. Our encoder block = DHSA + DGFF. From the Histoformer paper. |
+| **NAFBlock** | **N**onlinear **A**ctivation **F**ree block. A cheap, fast, purely convolutional block used in our decoder. From the NAFNet paper. |
+| **Φ_M (phi-M)** | The small side-network that predicts the raindrop mask `M`. "Grounding branch" — it *grounds* the main network in where the damage actually is. |
+| **SFT** | **S**patial **F**eature **T**ransform. How the mask gets injected into the backbone: the mask produces a per-pixel scale `γ` and shift `β`, applied as `γ·F + β`. It lets the mask say "pay attention *here*" without the backbone having to guess. |
+| **Adaptive gate `G`** | A learned per-pixel dial deciding, for each pixel, how much of the restored output to use vs. how much of the original input to keep. `D = x̃·(1−G) + T·G`. |
+| **Aux head** | A second small output tap partway up the decoder, trained to predict `x₀`. Costs one convolution and forces the network to internally represent the halfway state. |
+
+### The attention mechanism (§1.2 — the hard part)
+
+| Term | Plain meaning |
+|---|---|
+| **Attention** | A layer where every position looks at other positions and decides which ones matter, then mixes them accordingly. "What should I pay attention to?" |
+| **Self-attention** | Attention where the image looks at itself (rather than at some other input). |
+| **Head** | One independent copy of attention. 8 heads = 8 different "opinions" computed in parallel and concatenated. |
+| **Q, K, V** (query, key, value) | The three roles every position plays. Loosely: **Q** = "what am I looking for", **K** = "what do I offer", **V** = "what I actually hand over". Match Q against K to decide how much V to take. |
+| **Transposed attention** | Normally attention compares *pixels* to pixels — which is O(pixels²) and explodes on big images. Transposed (Restormer-style) attention compares *channels* to channels instead, which is cheap and independent of image size. |
+| **Softmax** | Turns a row of raw scores into positive weights that sum to 1 — i.e. "distribute 100 % of your attention across these options". |
+| **`softmax_1`** | Softmax with a `+1` added to the denominator, so the weights sum to *less* than 1. This lets a position attend to **nothing at all** and output zero, instead of being forced to spend a full unit of attention on whatever is least bad. |
+| **DHSA** | **D**ynamic-range **H**istogram **S**elf-**A**ttention. The idea: sort pixels by brightness and let each pixel attend to *others of similar brightness anywhere in the image*, rather than to its spatial neighbours. Raindrops share a brightness signature regardless of where they sit, so this groups them together. |
+| **Histogram / bin** | Sort all pixels by intensity, then chop that sorted list into equal groups. Each group is a "bin" of similar-brightness pixels. |
+| **BHR / FHR** | Two ways of chopping the *same* sorted list. **B**in-wise takes every *n*-th element (spread out → long-range view); **F**requency-wise takes consecutive runs (clumped → fine-grained view). Their two attention results are multiplied together. |
+| **`factor`** | How many bins. In the real Histoformer it is simply `num_heads` — **not** a separate setting, which is the mistake V17 fixed. |
+| **Sort / unsort** | The sort reorders pixels by brightness so attention can work on the ordering. Afterwards you **must** put them back where they came from. Forgetting the unsort leaves the output scrambled relative to the input, and nothing errors. |
+| **`scatter` / `gather`** | PyTorch operations for "pick these positions" (gather) and "put these back at these positions" (scatter). Scatter with the same index list is the exact inverse of gather. |
+| **DGFF** | **D**ual-scale **G**ated **F**eed-**F**orward. The other half of the HTB: two convolutions of different reach (5×5 and a dilated 3×3), one used as a *gate* on the other. "Gated" = one branch multiplies the other, so it can suppress or pass signal per-pixel. |
+| **Depthwise conv** | A convolution where each channel is filtered separately, never mixed. Far cheaper than a normal conv. |
+| **Dilated conv** | A convolution with gaps between the sampled pixels, so a 3×3 filter sees a 5×5 area at 3×3 cost — more reach, same price. |
+| **Pixel-shuffle / unshuffle** | Trade channels for resolution and back, with zero parameters. Shuffle: 4× fewer channels, 2× bigger picture. Used here to make the depthwise convs cheap. |
+| **Mish** | An activation function (a smooth curve applied elementwise). Like ReLU but smooth. |
+| **`temperature`** | A learnable multiplier on attention scores. High = attention becomes sharp/decisive, low = attention becomes soft/spread out. |
+
+### Training
+
+| Term | Plain meaning |
+|---|---|
+| **Stage 0 / 1 / 2 / 3** | Our training phases: warm up the mask branch, main training, fine-tune at higher resolution, then test-time tricks. |
+| **Gate (Gate 0/1/2)** | A quality bar that must be cleared before spending more compute. Gate 1 = "≥ 26.5 dB or stop". |
+| **Curriculum** | Deliberately training on small crops first and larger ones later — faster early, sharper late. |
+| **Patch / crop** | A small square cut out of a training image (e.g. 128×128) so many fit in memory at once. |
+| **Batch / micro-batch / accumulation** | How many images go through at once. If memory only allows 2 at a time but you want 16, run 8 micro-batches and add up the gradients before updating — "gradient accumulation". |
+| **Gradient** | Which direction to nudge each parameter to reduce the error. Training = repeatedly following gradients. |
+| **EMA** | **E**xponential **M**oving **A**verage. Keep a slowly-updated running average of the weights alongside the live ones. It is smoother and almost always scores better. **Our validation and both gates use the EMA copy.** |
+| **Gradient checkpointing** | Don't store intermediate values during the forward pass; recompute them during the backward pass. Trades ~30 % more time for a large memory saving. |
+| **AMP / bf16 / fp32** | Number precision. fp32 = full 32-bit; bf16 = half-size, ~2× faster and half the memory, slightly less precise. **AMP** automatically uses the cheap one where it is safe. Our sort is forced to fp32 because bf16 flattens too many distinct brightness values to sort meaningfully. |
+| **Autocast** | The PyTorch switch that turns AMP on for a region of code. `autocast(enabled=False)` forces full precision. |
+| **LR / cosine schedule / warm-up** | Learning rate = step size. Start small (warm-up), rise, then coast down along a cosine curve to a tiny value at the end. |
+| **Overfit test** | Deliberately train on one single batch until the model memorises it. If it *can't*, the architecture is broken — the single most informative cheap test. |
+| **Ablation** | Turn one component off, retrain, and see whether the score drops. The only honest way to know a component earns its place. |
+| **Charbonnier / L1 / LoG / FFT / SSIM loss** | Different definitions of "how wrong is this output". L1 = average pixel error; Charbonnier = a smoothed L1 that tolerates outliers; LoG = error on *edges*; FFT = error in the frequency domain; SSIM = error in local contrast and structure. We use a weighted sum. |
+| **Ramp** | Phasing a loss term in gradually instead of switching it on at full strength. |
+
+### Scoring
+
+| Term | Plain meaning |
+|---|---|
+| **PSNR** (dB) | Pixel-accuracy score. Higher is better; +1 dB is a solid improvement, and it is 70 % of what the leaderboard rewards. |
+| **SSIM** | Structural similarity, 0–1. Cares about local contrast and pattern rather than exact pixel values. |
+| **LPIPS** | "Does it *look* right to a human?", judged by a pretrained network. **Lower is better.** |
+| **Y channel** | The brightness part of an image once colour is split off. The benchmark scores brightness only, so we must too. |
+| **TTA** | **T**est-**T**ime **A**ugmentation. Run the same image flipped/rotated several ways, un-flip the outputs, average them. Costs inference time, gains a little accuracy. |
+| **Transductive** | Fine-tuning on the *test* images themselves at test time. Legitimate for a benchmark, useless in a real car — hence reported as a separate row. |
+
+---
+
 ## 0. Design rationale in one page
+
+> **What this network does, in four sentences.** A photo taken through a rainy
+> window has two things wrong with it at once: drops *covering* parts of the
+> scene, and the lens being *out of focus*. Most designs would need two networks
+> to undo two problems. Instead we run one network and hang a second, tiny output
+> off its middle that is trained to produce the halfway image — drops gone, still
+> blurry — which forces the network to solve the two problems in order, inside
+> itself, for the price of one extra convolution. A separate small branch predicts
+> *where* the drops are, and that map steers the main network so it works hardest
+> in the damaged places.
 
 ### 0.1 The objective we are actually optimizing
 
@@ -33,6 +140,13 @@ Gap decomposition from rank 14 → rank 1 (3.586 pts total): **PSNR 2.515 pts (7
 | Decision | Rationale |
 |---|---|
 | **Histoformer-class backbone at ~11 M, not Restormer at 26 M** | IIRLab took NTIRE 2025 3rd with stock Histoformer at **11.69 M / 12.62 GFLOPs**. Our 26.1 M Restormer pipeline scored lower. Smaller and better is available. |
+
+> **V17 CORRECTION (14 Aug 2026).** "Stock Histoformer at 11.69 M" is not the
+> published default. Measured directly from `sunshangquan/Histoformer`:
+> its own default (`dim=48`, blocks `[4,6,6,8]`) is **29.868 M**. The ~11.7 M
+> figure corresponds to **`dim=30` with FULL-width DGFF** (measured 11.786 M).
+> DGRNet at width 36 with half-width DGFF is **10.13 M** — a different budget
+> allocation, not that configuration. See `PROGRESS_LOG.md` § V17.
 | **DGFF only — GDFN removed** | They occupy the same slot. DGFF (5×5 dw ∥ 3×3 dilated dw, Mish gate) is a strict superset of GDFN (3×3 dw, GELU gate). Running both duplicates ≈⅓ of block parameters for no new function. |
 | **NAFBlock decoder** | DHSA's sort/gather is memory-bound and slow. Attention earns its cost in the encoder (identifying degradation); the decoder is reconstruction, where NAFBlocks are ~25 % cheaper in params and substantially faster in wall-clock. |
 | **Mask grounding, not scene routing** | Scene-type routing is data-starved at 4,713 training triplets: Falconi 13/32, MMAIrider 13/17, Just JiT 15/17, DERNet 17/17 — and our own 2-expert version, 14/17. Five independent failures. A per-pixel degradation mask conditions on *where* the degradation is, using supervision the dataset already provides. |
@@ -97,7 +211,16 @@ Four-level U-Net. **Reference configuration is IIRLab's proven Histoformer setup
 | 3 | H/4 × W/4 | 144 | 6 × HTB | 6 × NAFBlock |
 | Latent | H/8 × W/8 | 288 | 8 × HTB | — |
 
-- **Input padding: reflect-pad to a multiple of 32**, not the usual `2^depth = 8`. DHSA partitions `HW` into `B` equal bins at every level, and at a multiple of 8 **no bin count divides evenly at the latent level** — measured, `B ∈ {}` works. At a multiple of 32, `B ∈ {4, 8, 16}` all work at all four levels, so sequence padding (and the `softmax([-inf,…]) = NaN` path it drags in) never arises.
+- **Input padding: reflect-pad to a multiple of 32**, not the usual `2^depth = 8`. DHSA partitions `HW` by a bin factor at every level, and at a multiple of 8 the latent lands on odd extents (129×193 → 136×200 → 17×25, `HW = 425`) where the division fails. At a multiple of 32 it holds at all four levels.
+
+> **V17 CORRECTION (14 Aug 2026).** Two errors above, now fixed in code.
+> **(a)** There is no free `B` / `bins` hyperparameter — upstream Histoformer has
+> none; the bin factor **is** `num_heads`. The knob has been removed repo-wide.
+> The requirement is `HW % num_heads == 0`; measured, pad=8 fails for factors
+> 2, 4 and 8, pad=32 works for all — so the padding conclusion stands.
+> **(b)** Upstream does not mask with `-inf`. It zero-pads the sequence and uses
+> `softmax_1` = `exp(x) / (sum(exp(x)) + 1)`, which is finite on an all-zero row.
+> The `softmax([-inf,…]) = NaN` path described here is not a path upstream has.
 - **`torch.sort(..., stable=True)`, computed in fp32 with autocast disabled.** bf16 collapses a 147 k-element feature map to ~1.3 k distinct values (99.1 % tied), which destroys the intensity ordering DHSA is built on; and an unstable sort can return a different permutation when gradient checkpointing recomputes the forward, silently mismatching gradients to the forward pass. Everything downstream of the sort may stay in bf16.
 - **Resampling:** pixel-unshuffle down, pixel-shuffle up (parameter-free, no checkerboard).
 - **Skips:** concatenate + 1×1 conv to halve channels (Histoformer convention).
@@ -108,7 +231,63 @@ Four-level U-Net. **Reference configuration is IIRLab's proven Histoformer setup
 F ← F + DHSA(LN(F))
 F ← F + DGFF(LN(F))
 ```
-- **DHSA:** dynamic-range convolution (split channels; horizontally then vertically sort one half; concat; 1×1 → 3×3 depthwise) followed by histogram self-attention with **BHR** (B bins of HW/B elements — global) and **FHR** (HW/B bins of B elements — local), combined as `A = A_B ⊙ A_F`.
+- **DHSA:** ~~dynamic-range convolution (split channels; horizontally then vertically sort one half; concat; 1×1 → 3×3 depthwise) followed by histogram self-attention with **BHR** (B bins of HW/B elements — global) and **FHR** (HW/B bins of B elements — local), combined as `A = A_B ⊙ A_F`.~~
+
+> **V17 CORRECTION (14 Aug 2026) — this description was wrong in three ways and
+> produced three implementation defects. Replaced by the verified version below.**
+>
+> The actual mechanism, confirmed numerically against `sunshangquan/Histoformer`
+> (`tests/test_v17_reference_equivalence.py`, `max|Δ| ≤ 1.8e-07` at dim 36/144/288):
+>
+> 1. **Sort the first half of the channels spatially** — along `-2`, then `-1` —
+>    keeping both permutations. There is **no separate dynamic-range
+>    convolution**: the "1×1 → 3×3 depthwise" this text describes *is* the
+>    `qkv` / `qkv_dwconv` pair. Reading it as a separate module built it twice,
+>    at a cost of **853,488 params (7.77 %)**, now deleted.
+> 2. **`qkv` → `chunk(5)`** (two Q-K pairs + V); sort V by intensity over the
+>    flattened `HW`; gather Q1,K1,Q2,K2 with the *same* permutation.
+> 3. **BHR reads `HW` as `(factor, hw)`, FHR as `(hw, factor)`** — strided vs
+>    contiguous grouping of the *same* sorted sequence. In both, `factor` is
+>    folded into the **channel** axis, giving one `(head_dim·factor)²` transposed
+>    attention per head — **not** one attention per bin. There is **no free bin
+>    count**: `factor` *is* `num_heads`.
+> 4. Combine `A_B ⊙ A_F` ✅ (this part was right), unsort the intensity
+>    permutation, `project_out`, then **undo the step-1 spatial sort**. Omitting
+>    that last unsort leaves the attention output spatially permuted relative to
+>    the tensor the block's residual adds it to — it raises no error and passes
+>    every shape check.
+> 5. The softmax is **`softmax_1`** = `exp(x) / (Σexp(x) + 1)`, which lets a row
+>    attend to nothing. We compute it with the row max shifted out (exactly
+>    equal, and finite at logit 100 where upstream returns `nan`).
+
+**The same thing without the jargon.** DHSA's bet is that *raindrops look alike in
+brightness even when they are nowhere near each other*, so it is more useful to
+let a pixel consult other pixels of similar brightness than pixels that happen to
+be next to it. So:
+
+1. **Line the pixels up by brightness.** (Two sorts, one per axis, on half the
+   channels.) Write down the original positions — you will need them at the end.
+2. **Ask three questions of every pixel** (`Q`, `K`, `V`) using one 1×1 and one
+   3×3 depthwise convolution. There is only *one* such pair; the spec used to
+   describe it twice, and we built it twice, which is where 853,488 wasted
+   parameters came from.
+3. **Sort again, this time by `V`'s brightness**, and drag `Q` and `K` along in
+   exactly the same order so everything stays lined up.
+4. **Chop the sorted line into groups, twice, two different ways.** Once taking
+   every *n*-th pixel (spread out — sees the whole image), once taking
+   consecutive runs (clumped — sees fine detail). Run attention on each, then
+   **multiply the two results together**: a pixel is only strongly affected where
+   *both* views agree.
+5. **Put everything back where it came from** — undo the brightness sort, then
+   undo the two positional sorts from step 1. Skipping that last undo leaves the
+   output shuffled relative to the input it gets added to. It throws no error and
+   passes every shape test; it just quietly trains to a worse model. That is
+   exactly the bug V17 caught.
+
+**Why "one attention per head, not one per bin" matters.** We had read step 4 as
+"run a separate small attention inside each brightness group". Upstream instead
+folds the group index into the channel dimension and runs *one* larger attention
+per head. Same inputs, different mixing — and only the second one is Histoformer.
 - **DGFF:** `1×1 expand → pixel-shuffle → [5×5 dw ∥ 3×3 dilated dw] → Mish gate → unshuffle → 1×1 project`.
 
 **Decoder block — NAFBlock**, standard (LayerNorm2d, 1×1 expand ×2, 3×3 depthwise, SimpleGate, SCA, 1×1 project; then LN, FFN ×2, SimpleGate, project; learnable `β`, `γ` residual scalars). We already have a verified implementation at `stage2_Refiner/models/nafnet_refiner.py`.
@@ -211,24 +390,35 @@ If added: **latent level only** (H/8, 288 ch). Split channels 50/50 — 144 to D
 
 ### 1.8 Budget
 
-Measured with `tools/count_params.py` (HTB calibrated against Histoformer's published 11.69 M at this exact config; all other components counted from real `nn.Module`s):
+Measured with `tools/count_params.py` from real `nn.Module`s — **no component is calibrated or estimated**:
 
 | Component | Params |
 |---|---|
-| Encoder + latent, 22 × HTB @ ~12.0 C²/block | 9.783 M |
-| Decoder, 14 × NAFBlock @ ~7 C²/block | 1.052 M |
-| Grounding U-Net Φ_M (+ full-res refine head) | 0.154 M |
+| Encoder, 14 × HTB | 1.601 M |
+| Latent, 8 × HTB | 6.810 M |
+| Decoder, 14 × NAFBlock | 1.095 M |
+| Grounding U-Net Φ_M (+ full-res refine head) | 0.157 M |
 | SFT conditioning, 7 × 1×1 head | 0.064 M |
 | Adaptive gate | 334 |
 | Auxiliary head | 1.9 k |
 | Crude skips (levels 2, 3, latent) | 6.6 k |
-| Skips, resamplers, intro/ending | 0.236 M |
-| **Total** | **≈ 11.29 M** (built: **10.986 M**, −2.7 %) |
+| Skips, resamplers, intro/ending | 0.397 M |
+| **Total** | **10,132,701 (10.13 M)** |
+| *`ffn_full_width: true`* | *13,441,053 (+3.31 M)* |
 | *+ optional latent Mamba* | *+0.9 M* |
 
-> Earlier drafts of this table claimed 10.5 M with Φ_M at 0.47 M and SFT at 0.05 M. Both were wrong — Φ_M is 3× smaller than claimed, SFT as originally formulated was 50× larger. The totals happened to be close; the composition was not. **Re-run `count_params.py` after any structural change.**
+**11.29 M is a CEILING, not a target.** V2 and spec §8 check 10 assert
+`9 M ≤ total ≤ 11.29 M`. The former ±5 % band failed the model *for getting
+smaller* when V17 deleted the duplicated dynamic-range conv (10.986 → 10.133 M).
 
-Estimated **~13–14 GFLOPs @ 256×256**. Compare: Histoformer 11.69 M / 12.62 G (rank 3, 2025) · MSDT 16.6 M / 129.9 G (ranks 1–2, 2026) · **our current pipeline 161.9 M actual** (26.1 M reported).
+> Two rounds of this table have now been wrong. Earlier drafts claimed 10.5 M with
+> Φ_M at 0.47 M and SFT at 0.05 M — Φ_M was 3× smaller, SFT 50× larger. Then the
+> 10.986 M version carried 853,488 params of a module the reference does not have.
+> Both times the *total* looked plausible while the *composition* was wrong.
+> **Re-run `count_params.py` after any structural change, and re-run V17 after any
+> change to a block.**
+
+**FLOPs: still unmeasured.** An earlier estimate of "~13–14 GFLOPs @ 256×256" was block-level arithmetic against a DHSA that has since been rewritten, so it is withdrawn rather than updated. Measure it at B1 alongside `profile_mem`. For scale: Histoformer at its *published default* (dim=48) is **29.868 M**, measured — not the 11.69 M this document cited (that is dim=30 with full-width DGFF, 11.786 M measured) · MSDT 16.6 M / 129.9 G (ranks 1–2, 2026) · **our previous pipeline 161.9 M actual** (26.1 M reported).
 
 > These are estimates from block-level arithmetic. **Instantiate and print the real count before training** — the same class of error produced the 29.1 M-vs-161.9 M discrepancy in the manuscript.
 

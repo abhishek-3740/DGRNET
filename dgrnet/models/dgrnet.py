@@ -102,11 +102,12 @@ class DGRNet(nn.Module):
                  latent_blocks: int = 8,
                  dec_blocks: List[int] = (6, 4, 4),
                  heads: List[int] = (1, 2, 4, 8),
-                 bins: int = 8,
                  ffn_expansion: float = 8.0 / 3.0,
+                 ffn_full_width: bool = False,      # V17: upstream DGFF width
                  sft_placement: str = "both",       # 'enc' | 'dec' | 'both' | 'none'
                  grounding_width: int = 16,
                  crude_skip: bool = True,           # spec §1.2
+                 norm: str = "layer",               # 'layer' | 'instance'
                  use_checkpoint: bool = False):
         super().__init__()
         assert sft_placement in ("enc", "dec", "both", "none"), sft_placement
@@ -131,15 +132,25 @@ class DGRNet(nn.Module):
         self.downs = nn.ModuleList()
         for i, n in enumerate(enc_blocks):
             self.encoders.append(nn.ModuleList(
-                [HistogramTransformerBlock(chans[i], heads[i], bins, ffn_expansion)
+                [HistogramTransformerBlock(chans[i], heads[i], ffn_expansion,
+                                           norm=norm, ffn_full_width=ffn_full_width)
                  for _ in range(n)]))
             self.downs.append(Down(chans[i]))
 
         self.latent = nn.ModuleList(
-            [HistogramTransformerBlock(chans[3], heads[3], bins, ffn_expansion)
+            [HistogramTransformerBlock(chans[3], heads[3], ffn_expansion,
+                                       norm=norm, ffn_full_width=ffn_full_width)
              for _ in range(latent_blocks)])
 
         # ---------------- decoder ----------------
+        # `norm` deliberately does NOT reach the NAFBlock decoder.  The case for
+        # InstanceNorm is "divide out per-image brightness before the network
+        # decides what the degradation is" -- that is an ENCODER job.  In the
+        # decoder the same operation removes the absolute intensity the
+        # reconstruction has to reproduce, and here it would do so downstream of
+        # the global residual (`ending(f) + x_pad`), which is the only path
+        # carrying it.  MSDT applies it decoder-side too, but its decoder is
+        # transformer blocks doing a different job; do not copy that across.
         self.ups = nn.ModuleList()
         self.fuses = nn.ModuleList()
         self.decoders = nn.ModuleList()

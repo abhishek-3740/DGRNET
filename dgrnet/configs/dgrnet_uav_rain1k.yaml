@@ -1,0 +1,125 @@
+# =====================================================================
+#  DGRNet -- UAV-Rain1k pre-training config
+# =====================================================================
+# Train on UAV-Rain1k (800 paired images) as a pre-training step BEFORE
+# fine-tuning on Raindrop Clarity.
+#
+# Key differences from the Raindrop Clarity configs:
+#   1. dataset_type: uav_rain1k  (paired, no Blur intermediate)
+#   2. w_aux lowered to 0.05: aux head is pure deep supervision here,
+#      NOT the operator decomposition that triplets provide.
+#   3. gate0_strict: false -- sweep threshold first on new data.
+#   4. val_frac: 0.10 -- deterministic 10% hash-based holdout from train/
+#      (the test/ folder is NEVER used during training).
+#
+# !! 800 training images is SMALL. Watch for train/val divergence:
+# if training loss drops steadily but val PSNR plateaus or falls,
+# the model is overfitting and you should stop early.
+#
+# EVERY number you may need to change is marked  # <-- TUNE
+# =====================================================================
+
+seed: 42
+out: runs/uav_rain1k
+
+# ---- data -------------------------------------------------------------
+dataset_type: uav_rain1k
+data_root: ../DATASET/UAV-Rain1k/UAV-Rain1k       # <-- TUNE  relative to DGRNET/
+use_fixtures: false
+mask_scale_cache: runs/uav_rain1k/mask_scales.json
+workers: 2                # <-- TUNE  0 if you hit "broken pipe"/worker crashes
+val_frac: 0.10            # 10% of train/ held out by hash; test/ is UNTOUCHED
+
+# ---- model ------------------------------------------------------------
+# IDENTICAL to Raindrop Clarity -- same 10.13 M architecture.
+# Do not change these unless you know why.
+model:
+  width: 36
+  enc_blocks: [4, 4, 6]
+  latent_blocks: 8
+  dec_blocks: [6, 4, 4]
+  heads: [1, 2, 4, 8]
+  ffn_expansion: 2.6667
+  ffn_full_width: false
+  sft_placement: both
+  grounding_width: 16
+  crude_skip: true
+  use_checkpoint: true    # <-- TUNE  keep true on a laptop
+  norm: layer
+
+# ---- precision --------------------------------------------------------
+amp: true
+amp_dtype: fp16           # <-- TUNE  bf16 for RTX 30xx/40xx/50xx
+
+# ---- loss (spec §2) ---------------------------------------------------
+# w_aux is lowered: UAV-Rain1k is paired (x0 == b0), so the aux head is
+# just deep supervision, not operator decomposition.  The full 0.30 weight
+# would over-supervise the decoder on a trivial signal.
+loss:
+  w_char: 1.00
+  w_log:  0.05
+  w_ssim: 0.10
+  w_fft:  0.01
+  w_lpips: 0.10
+  w_corr:  0.05
+  w_aux:   0.05            # <-- lowered from 0.30 for paired data
+  w_mask:  0.10
+  w_mask_late: 0.02
+  mask_decay_step: 5000
+  ramp_start: 5000
+  ramp_end:   9000
+  use_lpips: false
+
+# ---- Stage 0: grounding warm-up ---------------------------------------
+steps: 2000               # <-- TUNE  raise to 5000 if Gate 0 fails
+micro_batch: 4
+
+# Gate 0: set to non-strict for initial exploration on new data.
+# Run measure_mask_floor FIRST to confirm the mask target is separable.
+gate0_threshold: 0.55
+gate0_mask_threshold: 0.5
+gate0_strict: false       # sweep threshold first on new data
+
+# ---- Stage 1 curriculum -----------------------------------------------
+# 800 images is small -- keep the curriculum SHORT to avoid overfitting.
+# until_step is CUMULATIVE. patch must be a multiple of 32.
+# effective batch = micro_batch * accum -- keep it >= 8.
+# If you OOM: halve micro_batch and DOUBLE accum. Never lower patch to fix OOM.
+stage1_curriculum:                                              # <-- TUNE
+  - {until_step: 8000,  patch: 128, micro_batch: 4, accum: 4}  # effective 16
+  - {until_step: 14000, patch: 160, micro_batch: 2, accum: 4}  # effective 8
+  - {until_step: 18000, patch: 192, micro_batch: 1, accum: 8}  # effective 8
+
+# ---- Stage 2 curriculum (only after Stage 1 clears its gate) ----------
+stage2_curriculum:                                              # <-- TUNE
+  - {until_step: 6000, patch: 256, micro_batch: 1, accum: 8}
+
+lr:  3.0e-4
+lr2: 1.0e-4
+restart_period: 2000
+
+# ---- checkpointing & resume -------------------------------------------
+resume: true
+ckpt_every: 250           # <-- TUNE  lower = less lost on a crash
+log_every: 25
+
+# ---- validation -------------------------------------------------------
+val_every: 500            # <-- TUNE  more frequent than Raindrop Clarity
+                          # because the dataset is small and overfitting is likely
+val_lpips: true
+val_limit: null
+val_max_batches: 30       # <-- TUNE
+
+stage0_ckpt: runs/uav_rain1k/stage0.pth
+stage1_ckpt: runs/uav_rain1k/stage1_final.pth
+init_from_ema: true
+
+# ---- inference --------------------------------------------------------
+inference:
+  tta: true
+  scales: [1.0, 0.8, 1.2]
+  reduce: median
+  tau_v: 0.01
+  adapt_steps: 300
+  adapt_lr: 1.0e-5
+  adapt_micro_batch: 1

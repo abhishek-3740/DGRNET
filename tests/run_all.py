@@ -22,6 +22,7 @@ SUITES = [
     ("V16      norm option + validate",   ["tests/test_v16_norm_val.py"]),
     ("V17      vs Histoformer/NAFNet",    ["tests/test_v17_reference_equivalence.py"]),
     ("V18      resume after interrupt",   ["tests/test_v18_resume.py"]),
+    ("V19      UAV-Rain1k wiring",        ["tests/test_uav_rain1k_dataset.py"]),
     ("spec §8     safety checklist",      ["-m", "dgrnet.tools.safety_checks"]),
     # Real-data suites.  Both SKIP cleanly (exit 0) when Dataset/ is absent, so
     # the ladder stays runnable on a machine that has only the code.

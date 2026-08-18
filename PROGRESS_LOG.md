@@ -610,6 +610,111 @@ right, not that the model is good.
 
 ---
 
+# UAV-Rain1k wiring + Phase-2 fine-tune path — 18 August 2026
+
+Two-phase plan: pre-train on UAV-Rain1k, then fine-tune on Raindrop Clarity.
+Ladder: **15/15 suites, 263 checks, 0 failures** — but see the coverage caveat
+at the end of this entry before treating that as equivalent to the 398-check run.
+
+### The package was broken on arrival
+
+`import dgrnet` failed outright. The incoming UAV files had been written as
+`DGRNET/data/uav_rain1k.py`, which on a case-insensitive filesystem renamed the
+on-disk directory `dgrnet` -> `DGRNET`. Python's Windows importer performs a
+case check, so the entire package became unimportable — no test, no tool, no
+training entry point ran. Fixed by a two-step rename, and the new files were
+re-staged under lowercase paths: git had recorded `DGRNET/...`, which on the
+Linux GPU box would have produced a SECOND directory and broken imports there.
+
+### Resume bug: `best` never survived
+
+`save_latest()` ran BEFORE `run_val()` in the training loop, so the persisted
+`best` always predated the current step's validation. A resume restored
+`best = -inf`, and the first post-resume validation then overwrote
+`{tag}_best.pth` with a worse model — precisely the failure that putting `best`
+into the checkpoint was meant to prevent. Observed live
+(`best score so far -inf at step 2`), fixed by validating first, and covered by
+a data-free ordering assertion in V18.
+
+### MASK_FLOOR was measurable but not applicable
+
+`tools/measure_mask_floor.py` could derive a per-dataset value; nothing could
+use it, because `normalise_mask` read the module constant. `floor` is now a
+parameter threaded through both dataset classes, both builders, and the configs
+(`mask_floor:`).
+
+This matters far more for UAV-Rain1k than it did for Clarity. On Clarity every
+crop contains drops (measured: quietest crop 2.9x above the floor), so the floor
+is inert. Aerial imagery has genuinely rain-free regions, so there the floor
+actually engages — and a wrong value trains Phi_M to hallucinate rain from
+sensor noise with no signature in the loss curve.
+
+### UAV-Rain1k loader corrections
+
+* `x0` and `b0` are the same file on paired data; it was decoding that image
+  twice per sample, every epoch. Decoded once and shared.
+* An early `return` on a missing `data_root` left `cache_path`/`scale_cache`
+  undefined, so a wrong path surfaced later as an unrelated `AttributeError`.
+  All attributes are now set before any return.
+* `_load` was re-implemented instead of imported.
+
+### Added
+
+* `configs/dgrnet_clarity_gpu.yaml` — Phase 2, with the GPU box's real paths
+  from `files_and_folders.txt` (including the doubled folder names), `w_aux`
+  back to 0.30, strict Gate 0, the full 200k curriculum.
+* `init_from` — explicit cross-dataset fine-tune entry, taking precedence over
+  `ckpt_in`. Previously the only route was pointing `stage0_ckpt` at a Stage-1
+  checkpoint, which reads as a bug and breaks the moment Stage 0 is re-run.
+  Loads WEIGHTS ONLY: optimizer, EMA count, step and LR schedule all restart,
+  because a fine-tune is a new run and Adam moments from another data
+  distribution should not carry over.
+* `tools/evaluate.py` — scores the reserved `test/` split. In-training
+  validation uses a holdout carved from `train/` and `stage1_best.pth` is
+  *selected* on it, so it is not an unbiased estimate.
+* `GPU_RUNBOOK.md` — the ordered two-phase command sequence.
+* `tests/test_uav_rain1k_dataset.py` registered as V19.
+
+### The aux head is inert on UAV-Rain1k
+
+UAV-Rain1k is paired: `x0 == b0`. `L_aux = char(aux_x0, x0)` therefore becomes a
+second copy of the main reconstruction loss at a different tap — ordinary deep
+supervision, not the operator decomposition that is DGRNet's distinguishing
+idea (spec 0.3). `w_aux` is 0.05 for UAV and 0.30 for Clarity.
+
+**A good UAV-Rain1k result does not validate the aux-head design.** That
+mechanism is only exercised in Phase 2.
+
+### Gate 0 will likely be marginal on UAV-Rain1k
+
+The 0.55 bar was set for lens raindrops — compact blobs. Rain streaks are thin
+and elongated, and IoU is harsh on thin structures. The UAV config ships
+`gate0_strict: false` so a low score does not block the run. Sweep the
+binarisation threshold before concluding Phi_M failed to learn.
+
+### COVERAGE CAVEAT — read before trusting "15/15"
+
+Four suites SKIPPED cleanly (exit 0) because their assets are not on this
+machine, so the run is 263 checks against 398 in the previous full pass:
+
+| Suite | Why it skipped |
+|---|---|
+| V17 vs Histoformer/NAFNet | `NAFNet/` absent |
+| V18 resume run (data half) | `Dataset/` absent |
+| real data micro-verification | `Dataset/` absent |
+| Phase B logic dry-runs | `Dataset/` absent |
+
+**The two most valuable suites did not execute**: V17 (numerical equivalence of
+DHSA/DGFF/NAFBlock against upstream) and Phase B (Gate 0 enforcement, the
+inference CLI, real-data dry runs). The UAV pipeline was verified separately
+end-to-end against synthetic data — dispatch, Stage 0, Gate 0, Stage 1,
+validation, resume and `init_from` all confirmed — but that is not a substitute.
+
+**Re-run `python tests/run_all.py` on the GPU box, where `Dataset/` exists**, and
+re-clone NAFNet if V17 coverage is wanted, before reading any result as verified.
+
+---
+
 # Implementation phase CLOSED — 15 August 2026
 
 **Tier 1 complete. Repository frozen. Strictly blocked on GPU provisioning.**

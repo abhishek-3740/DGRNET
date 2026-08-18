@@ -20,6 +20,7 @@
 
 # ---- outputs ----------------------------------------------------------
 *.png
+*.svg
 *.jpg
 *.jpeg
 !docs/**/*.png
@@ -51,10 +52,14 @@ env/
 Thumbs.db
 desktop.ini
 
-# ---- reference clones (V17 equivalence suite) --------------------------
-# Read-only upstream sources, cloned for tests/test_v17_reference_equivalence.py.
-# V17 skips cleanly when they are absent, so they are never a build dependency.
-#   git clone https://github.com/sunshangquan/Histoformer
-#   git clone https://github.com/megvii-research/NAFNet
+# ---- upstream vendored repos -----------------------------------------
+# These are reference implementations, not our code.
 Histoformer/
 NAFNet/
+
+# ---- large archives ---------------------------------------------------
+*.zip
+
+# local machine directory listing (1.5 MB of filenames; layout is captured
+# in GPU_RUNBOOK.md and the configs instead)
+files_and_folders.txt

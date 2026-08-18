@@ -58,8 +58,9 @@ def raw_mask(x_tilde: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
     return (x_tilde - x0).abs().sum(-3, keepdim=True)
 
 
-def normalise_mask(raw: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
-    """m~ = clamp(raw / max(S, MASK_FLOOR), 0, 1).
+def normalise_mask(raw: torch.Tensor, scale: Optional[float] = None,
+                   floor: Optional[float] = None) -> torch.Tensor:
+    """m~ = clamp(raw / max(S, floor), 0, 1).  `floor` defaults to MASK_FLOOR.
 
     Spec §1.3.  The floor and the full-image scope are both load-bearing; do NOT
     simplify to ``raw / (raw.max() + 1e-6)``:
@@ -81,8 +82,18 @@ def normalise_mask(raw: torch.Tensor, scale: Optional[float] = None) -> torch.Te
     maps it to 0.127 and leaves every real drop untouched.  Re-derive on real
     data with tools/measure_mask_floor.py before Stage 0 (B2).
     """
+    # `floor` is a PARAMETER, not just the module constant, because the correct
+    # value is dataset-dependent and must be re-derived per dataset
+    # (tools/measure_mask_floor.py).  0.25 was measured on Raindrop Clarity,
+    # where every crop contains drops so the floor never engages.  UAV-Rain1k is
+    # aerial imagery with genuinely rain-free regions, so there the floor DOES
+    # engage and a wrong value trains Phi_M to hallucinate rain from sensor
+    # noise -- with no signature in the loss curve.  Making it configurable is
+    # what lets a measured value actually be used instead of edited into source.
+    f = MASK_FLOOR if floor is None else float(floor)
+    assert f > 0, f"mask floor must be positive, got {f}"
     S = float(raw.max()) if scale is None else float(scale)
-    return (raw / max(S, MASK_FLOOR)).clamp(0.0, 1.0)
+    return (raw / max(S, f)).clamp(0.0, 1.0)
 
 
 # --------------------------------------------------------------------------
@@ -107,8 +118,11 @@ class RaindropClarity(Dataset):
     def __init__(self, roots: List[Dict], patch_size: int = 128, train: bool = True,
                  cache_path: Optional[str] = None, seed: int = 42,
                  limit: Optional[int] = None, split: str = "all",
-                 val_frac: float = 0.05):
+                 val_frac: float = 0.05, mask_floor: Optional[float] = None):
         assert split in ("all", "train", "val"), split
+        # None -> the module default. Set it from the config once
+        # tools/measure_mask_floor.py has been run on THIS dataset.
+        self.mask_floor = mask_floor
         self.patch, self.train, self.seed = patch_size, train, seed
         # NO self.rng here.  A seeded Random stored on the dataset is COPIED into
         # every DataLoader worker, so all workers draw the identical crop and
@@ -241,7 +255,7 @@ class RaindropClarity(Dataset):
         # added after construction).
         S = self.scale_cache.get(s["x_tilde"], float(raw_full.max()))
         item = dict(x_tilde=x_tilde, x0=x0, b0=b0,
-                    mask=normalise_mask(raw_full, S),
+                    mask=normalise_mask(raw_full, S, self.mask_floor),
                     category=s["category"], scene_id=s["scene_id"],
                     is_triplet=s["is_triplet"])
 

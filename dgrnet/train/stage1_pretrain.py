@@ -19,6 +19,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from ..data.raindrop_clarity import FixtureDataset, RaindropClarity
+from ..data.uav_rain1k import UAVRain1k
 from ..data.transforms import collate
 from ..eval.metrics import LPIPSMetric
 from ..losses.composite import DGRLoss
@@ -28,9 +29,24 @@ from .engine import (STAGE1_CURRICULUM, STAGE2_CURRICULUM, CurriculumPhase,
                      phase_for_step, set_seed, validate, validate_mask)
 
 
+def _is_uav(cfg) -> bool:
+    """True if the config selects the UAV-Rain1k dataset."""
+    return cfg.get("dataset_type", "raindrop_clarity") == "uav_rain1k"
+
+
 def build_dataset(cfg, patch: int, train: bool = True):
     if cfg.get("use_fixtures", False):
         return FixtureDataset(n=cfg.get("fixture_n", 32), size=patch)
+
+    if _is_uav(cfg):
+        return UAVRain1k(root=cfg["data_root"], patch_size=patch, train=train,
+                         cache_path=cfg.get("mask_scale_cache"),
+                         limit=cfg.get("limit"),
+                         seed=cfg.get("seed", 42),
+                         split="train",
+                         val_frac=cfg.get("val_frac", 0.10),
+                         mask_floor=cfg.get("mask_floor"))
+
     # split='train' holds out the val scenes unless an explicit val_roots was
     # given -- otherwise the held-out set is also being trained on and every
     # gate reads high for the wrong reason.
@@ -39,7 +55,8 @@ def build_dataset(cfg, patch: int, train: bool = True):
                            limit=cfg.get("limit"),       # `limit` = CPU dry-runs
                            seed=cfg.get("seed", 42),
                            split="all" if cfg.get("val_roots") else "train",
-                           val_frac=cfg.get("val_frac", 0.05))
+                           val_frac=cfg.get("val_frac", 0.05),
+                           mask_floor=cfg.get("mask_floor"))
 
 
 def build_val_loader(cfg, workers: int = 0):
@@ -57,14 +74,23 @@ def build_val_loader(cfg, workers: int = 0):
         # Smoke path only: fixtures have no held-out split, so this exercises the
         # code, not the model.  Never read a gate off it.
         ds = FixtureDataset(n=cfg.get("fixture_n", 32), size=cfg.get("val_patch", 128))
+    elif _is_uav(cfg):
+        ds = UAVRain1k(root=cfg["data_root"], train=False,
+                       cache_path=cfg.get("mask_scale_cache"), limit=limit,
+                       seed=cfg.get("seed", 42),
+                       split=cfg.get("val_split", "val"),
+                       val_frac=cfg.get("val_frac", 0.10),
+                       mask_floor=cfg.get("mask_floor"))
     elif cfg.get("val_roots"):
         ds = RaindropClarity(roots=cfg["val_roots"], train=False,
-                             cache_path=cfg.get("mask_scale_cache"), limit=limit)
+                             cache_path=cfg.get("mask_scale_cache"), limit=limit,
+                             mask_floor=cfg.get("mask_floor"))
     else:
         ds = RaindropClarity(roots=cfg["roots"], train=False,
                              cache_path=cfg.get("mask_scale_cache"), limit=limit,
                              seed=cfg.get("seed", 42),
-                             split="val", val_frac=cfg.get("val_frac", 0.05))
+                             split="val", val_frac=cfg.get("val_frac", 0.05),
+                             mask_floor=cfg.get("mask_floor"))
     if len(ds) == 0:
         print("[val] no validation samples -- validation disabled")
         return None
@@ -240,6 +266,20 @@ def _train_curriculum(cfg, curriculum, device, tag, ckpt_in=None, engine_cfg=Non
     _latest = os.path.join(cfg.get("out", "."), f"{tag}_latest.pth")
     _will_resume = cfg.get("resume", True) and os.path.exists(_latest)
 
+    # `init_from` is the CROSS-DATASET fine-tune entry: point it at a finished
+    # checkpoint from another dataset (e.g. the UAV-Rain1k run) to start this
+    # stage from those weights.  It takes precedence over `ckpt_in`, which is
+    # the within-dataset Stage-0 -> Stage-1 handoff.
+    #
+    # Without this the only way to fine-tune UAV -> Clarity was to point
+    # `stage0_ckpt` at a Stage-1 checkpoint, which reads as a bug to anyone
+    # else and silently breaks the moment Stage 0 is re-run.
+    #
+    # Both paths load WEIGHTS ONLY -- optimizer, EMA count, step and LR schedule
+    # all restart.  That is deliberate: a fine-tune is a new run with its own
+    # schedule, not a continuation, and carrying the old optimizer state over
+    # would apply Adam moments from a different data distribution.
+    ckpt_in = cfg.get("init_from") or ckpt_in
     if ckpt_in and os.path.exists(ckpt_in) and not _will_resume:
         sd = torch.load(ckpt_in, map_location=device, weights_only=False)
         model.load_state_dict(sd["ema"]["shadow"] if cfg.get("init_from_ema", True)
@@ -331,10 +371,15 @@ def _train_curriculum(cfg, curriculum, device, tag, ckpt_in=None, engine_cfg=Non
                 msg = "  ".join(f"{k}={v:.4f}" for k, v in terms.items()
                                 if k in ("total", "char", "log", "ssim", "fft", "aux", "mask"))
                 print(f"[{tag}] {eng.step}/{total} lr={eng.lr_at(eng.step):.2e}  {msg}")
-            if stepped and eng.step % cfg.get("ckpt_every", 5000) == 0:
-                save_latest()
+            # ORDER MATTERS: validate BEFORE checkpointing.  The other way
+            # round, save_latest() persists a `best` that predates this step's
+            # validation, so a resume restores a stale (often -inf) best and the
+            # first post-resume validation overwrites {tag}_best.pth with a worse
+            # model -- the exact failure `best` was put in the checkpoint to stop.
             if stepped and val_dl is not None and eng.step % val_every == 0:
                 run_val()
+            if stepped and eng.step % cfg.get("ckpt_every", 5000) == 0:
+                save_latest()
     except KeyboardInterrupt:
         # Ctrl-C is a NORMAL way to stop a laptop run, not a crash.  Without this
         # the operator loses everything back to the last ckpt_every boundary.
@@ -345,6 +390,7 @@ def _train_curriculum(cfg, curriculum, device, tag, ckpt_in=None, engine_cfg=Non
     torch.save(eng.state_dict(), os.path.join(out_dir, f"{tag}_final.pth"))
     if val_dl is not None:
         run_val()                                   # always score the final state
+        save_latest()          # so `best` from that last validation is durable
         print(f"[{tag}] BEST score {best['score']:.4f} at step {best['step']}  "
               f"(psnr={best['psnr']:.4f} ssim={best['ssim']:.4f} "
               f"lpips={best['lpips']:.4f}) -> {tag}_best.pth")

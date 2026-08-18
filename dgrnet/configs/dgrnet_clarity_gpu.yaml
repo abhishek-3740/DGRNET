@@ -1,0 +1,148 @@
+# =====================================================================
+#  DGRNet -- Raindrop Clarity, GPU box.  PHASE 2: fine-tune from UAV.
+# =====================================================================
+# Run this AFTER dgrnet_uav_rain1k.yaml has finished Stage 1.
+#
+# Paths assume the layout in files_and_folders.txt -- the repo lives in
+# RainDrop/DGRNET/ and the data in RainDrop/DATASET/, so the dataset is
+# one level up from the repo root.  Note the DOUBLED folder names; that
+# is how the archives extract.
+#
+#   RainDrop/
+#   |- DATASET/
+#   |  |- DayRainDrop_Train/DayRainDrop_Train/{Blur,Clear,Drop}/<scene>/*.png
+#   |  |- NightRainDrop_Train/NightRainDrop_Train/{Blur,Clear,Drop}/<scene>/*.png
+#   |  \- UAV-Rain1k/UAV-Rain1k/{train,test}/{input,target}/*.png
+#   \- DGRNET/          <- repo root, run every command from here
+#
+# EVERY number you may need to change is marked  # <-- TUNE
+# =====================================================================
+
+seed: 42
+out: runs/clarity_gpu
+
+# ---- fine-tune source -------------------------------------------------
+# Weights only: optimizer, EMA count, step and LR schedule all restart.
+# A fine-tune is a new run with its own schedule, not a continuation.
+# Comment this out to train Clarity from scratch instead.
+init_from: runs/uav_rain1k/stage1_best.pth       # <-- TUNE
+
+# ---- data -------------------------------------------------------------
+dataset_type: raindrop_clarity
+use_fixtures: false
+mask_scale_cache: runs/clarity_gpu/mask_scales.json
+workers: 4                # <-- TUNE  0 if you hit worker/pipe errors
+
+# Drop -> x~ (the only inference input) | Blur -> x0 | Clear -> b0.
+# Blur is load-bearing twice over and must NEVER be replaced by Clear:
+#   * the Phi_M target is |Drop - Blur|, which isolates the DROPS.
+#     |Drop - Clear| lights up the whole frame on raindrop-focused images,
+#     because there the entire background is defocused -- the mask would
+#     learn "everything".
+#   * the aux head is supervised by Blur, which is what forces the
+#     intermediate "drops removed, defocus not yet inverted" state.
+# For background-focused samples Blur == Clear, so both uses degrade
+# gracefully with no special case.
+roots:
+  - {name: day,   path: ../DATASET/DayRainDrop_Train/DayRainDrop_Train,     drop_dir: Drop, blur_dir: Blur, clear_dir: Clear}
+  - {name: night, path: ../DATASET/NightRainDrop_Train/NightRainDrop_Train, drop_dir: Drop, blur_dir: Blur, clear_dir: Clear}
+
+val_frac: 0.05            # scene-level holdout. BY SCENE, never by frame --
+                          # consecutive frames of one scene are near-duplicates,
+                          # so a frame split leaks and every gate reads high.
+
+# mask_floor: 0.25        # <-- TUNE  UNCOMMENT with the value printed by
+                          # tools/measure_mask_floor. Leave commented to use the
+                          # 0.25 default, which is measured-inert on the night
+                          # raindrop-focused split but UNVALIDATED on day and
+                          # background-focused data. Run it before Stage 0.
+
+# ---- model ------------------------------------------------------------
+# IDENTICAL to the UAV config -- the weights must load. Do not change one
+# without the other or init_from will fail with a shape mismatch.
+model:
+  width: 36
+  enc_blocks: [4, 4, 6]
+  latent_blocks: 8
+  dec_blocks: [6, 4, 4]
+  heads: [1, 2, 4, 8]
+  ffn_expansion: 2.6667
+  ffn_full_width: false
+  sft_placement: both
+  grounding_width: 16
+  crude_skip: true
+  use_checkpoint: true    # <-- TUNE  false is ~30% faster if VRAM allows
+  norm: layer
+
+# ---- precision --------------------------------------------------------
+amp: true
+amp_dtype: bf16           # <-- TUNE  fp16 on RTX 20xx / GTX 16xx
+
+# ---- loss -------------------------------------------------------------
+# w_aux is BACK TO 0.30 here. Clarity provides real triplets, so the aux
+# head recovers its actual job -- predicting the intermediate x0 -- which
+# is the operator decomposition UAV-Rain1k cannot exercise.
+loss:
+  w_char: 1.00
+  w_log:  0.05
+  w_ssim: 0.10
+  w_fft:  0.01
+  w_lpips: 0.10
+  w_corr:  0.05
+  w_aux:   0.30
+  w_mask:  0.10
+  w_mask_late: 0.02
+  mask_decay_step: 30000
+  ramp_start: 30000
+  ramp_end:   50000
+  use_lpips: false        # enable at Stage 2 only
+
+# ---- Stage 0: grounding warm-up ---------------------------------------
+steps: 10000              # <-- TUNE
+micro_batch: 16           # <-- TUNE  Stage 0 trains only the tiny Phi_M branch
+
+gate0_threshold: 0.55
+gate0_mask_threshold: 0.5
+gate0_strict: true        # Clarity is the dataset the 0.55 bar was set for
+
+# ---- Stage 1 curriculum -----------------------------------------------
+# The full recipe. until_step is CUMULATIVE, patch must be a multiple of 32,
+# effective batch = micro_batch * accum. If you OOM: halve micro_batch and
+# DOUBLE accum. Never lower patch to fix OOM.
+stage1_curriculum:                                                # <-- TUNE
+  - {until_step: 80000,  patch: 128, micro_batch: 8, accum: 2}    # effective 16
+  - {until_step: 150000, patch: 192, micro_batch: 4, accum: 2}    # effective 8
+  - {until_step: 200000, patch: 256, micro_batch: 2, accum: 4}    # effective 8
+
+# ---- Stage 2 curriculum (only after Stage 1 clears Gate 1) ------------
+stage2_curriculum:                                                # <-- TUNE
+  - {until_step: 100000, patch: 384, micro_batch: 1, accum: 8}
+
+lr:  3.0e-4
+lr2: 1.0e-4
+restart_period: 25000
+
+# ---- checkpointing & resume -------------------------------------------
+resume: true              # re-running the same command CONTINUES
+ckpt_every: 1000          # <-- TUNE
+log_every: 100
+
+# ---- validation (Gates 1 and 2) ---------------------------------------
+val_every: 5000           # <-- TUNE
+val_lpips: true
+val_limit: null
+val_max_batches: 200      # <-- TUNE  null = the whole held-out split
+
+stage0_ckpt: runs/clarity_gpu/stage0.pth
+stage1_ckpt: runs/clarity_gpu/stage1_final.pth
+init_from_ema: true
+
+# ---- inference --------------------------------------------------------
+inference:
+  tta: true
+  scales: [1.0, 0.8, 1.2]
+  reduce: median
+  tau_v: 0.01
+  adapt_steps: 300
+  adapt_lr: 1.0e-5
+  adapt_micro_batch: 1

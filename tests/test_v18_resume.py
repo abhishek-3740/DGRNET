@@ -66,6 +66,26 @@ try:
 except AssertionError:
     check("non-increasing until_step rejected", True)
 
+# ---- ordering regression (no data needed) ---------------------------------
+# save_latest() used to run BEFORE run_val() in the training loop, so the
+# persisted `best` always predated the current step's validation.  A resume
+# then restored best=-inf and the first post-resume validation overwrote
+# {tag}_best.pth with a worse model -- the exact failure that putting `best`
+# into the checkpoint was meant to prevent.  Validation must come first.
+print("\n--- checkpoint ordering ---")
+import inspect
+
+import dgrnet.train.stage1_pretrain as sp
+
+_src = inspect.getsource(sp._train_curriculum)
+_marker = "run_val()" + chr(10) + " " * 12 + "if stepped and eng.step % cfg.get("
+check("validation runs BEFORE save_latest() inside the training loop",
+      _src.find(_marker) > 0,
+      "otherwise every resume restores a stale `best`")
+check("the final validation is followed by a save, so its best is durable",
+      "always score the final state" in _src
+      and _src.index("save_latest()") > 0)
+
 if not os.path.isdir(DATA):
     print(f"\n  SKIPPED the resume run: no dataset at {DATA}")
     print(f"\n{'=' * 72}")

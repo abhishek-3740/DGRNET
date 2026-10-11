@@ -30,17 +30,6 @@ mask_scale_cache: runs/uav_rain1k/mask_scales.json
 workers: 2                # <-- TUNE  0 if you hit "broken pipe"/worker crashes
 val_frac: 0.10            # 10% of train/ held out by hash; test/ is UNTOUCHED
 
-# mask_floor: 0.25        # <-- TUNE  UNCOMMENT and set to the value printed by
-                          # tools/measure_mask_floor, but ONLY if its final line
-                          # says the current floor is TOO LOW or TOO HIGH.
-                          # Leave commented if it says "no change needed".
-                          # This matters more here than on Raindrop Clarity:
-                          # Clarity crops all contain drops so the floor never
-                          # engages, but UAV aerial imagery has genuinely
-                          # rain-free regions where it does -- and a wrong value
-                          # trains Phi_M to hallucinate rain from sensor noise,
-                          # with no signature in the loss curve.
-
 # ---- model ------------------------------------------------------------
 # IDENTICAL to Raindrop Clarity -- same 10.13 M architecture.
 # Do not change these unless you know why.
@@ -59,7 +48,7 @@ model:
   norm: layer
 
 # ---- precision --------------------------------------------------------
-amp: true
+amp: false
 amp_dtype: fp16           # <-- TUNE  bf16 for RTX 30xx/40xx/50xx
 
 # ---- loss (spec §2) ---------------------------------------------------
@@ -97,9 +86,9 @@ gate0_strict: false       # sweep threshold first on new data
 # effective batch = micro_batch * accum -- keep it >= 8.
 # If you OOM: halve micro_batch and DOUBLE accum. Never lower patch to fix OOM.
 stage1_curriculum:                                              # <-- TUNE
-  - {until_step: 8000,  patch: 128, micro_batch: 4, accum: 4}  # effective 16
-  - {until_step: 14000, patch: 160, micro_batch: 2, accum: 4}  # effective 8
-  - {until_step: 18000, patch: 192, micro_batch: 1, accum: 8}  # effective 8
+  - {until_step: 8000,  patch: 128, micro_batch: 8,  accum: 2}  # Effective batch 16
+  - {until_step: 14000, patch: 160, micro_batch: 4,  accum: 4}  # Effective batch 16
+  - {until_step: 18000, patch: 192, micro_batch: 2,  accum: 8}  # Effective batch 16
 
 # ---- Stage 2 curriculum (only after Stage 1 clears its gate) ----------
 stage2_curriculum:                                              # <-- TUNE
@@ -134,3 +123,5 @@ inference:
   adapt_steps: 300
   adapt_lr: 1.0e-5
   adapt_micro_batch: 1
+
+mask_floor: 0.25

@@ -1,0 +1,1 @@
+ERROR: no Stage-0 checkpoint found. Looked in runs/uav_rain1k/ for stage0.pth and stage0_FAILED_GATE.pth. Pass --weights explicitly.

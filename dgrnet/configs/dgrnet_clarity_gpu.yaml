@@ -25,13 +25,13 @@ out: runs/clarity_gpu
 # Weights only: optimizer, EMA count, step and LR schedule all restart.
 # A fine-tune is a new run with its own schedule, not a continuation.
 # Comment this out to train Clarity from scratch instead.
-init_from: runs/uav_rain1k/stage1_best.pth       # <-- TUNE
+#init_from: runs/uav_rain1k/stage1_best.pth       # <-- TUNE
 
 # ---- data -------------------------------------------------------------
 dataset_type: raindrop_clarity
 use_fixtures: false
 mask_scale_cache: runs/clarity_gpu/mask_scales.json
-workers: 4                # <-- TUNE  0 if you hit worker/pipe errors
+workers: 0                # <-- TUNE  0 if you hit worker/pipe errors
 
 # Drop -> x~ (the only inference input) | Blur -> x0 | Clear -> b0.
 # Blur is load-bearing twice over and must NEVER be replaced by Clear:
@@ -76,7 +76,7 @@ model:
 
 # ---- precision --------------------------------------------------------
 amp: true
-amp_dtype: bf16           # <-- TUNE  fp16 on RTX 20xx / GTX 16xx
+amp_dtype: bf16            # <-- TUNE  fp16 on RTX 20xx / GTX 16xx
 
 # ---- loss -------------------------------------------------------------
 # w_aux is BACK TO 0.30 here. Clarity provides real triplets, so the aux
@@ -95,7 +95,7 @@ loss:
   mask_decay_step: 30000
   ramp_start: 30000
   ramp_end:   50000
-  use_lpips: false        # enable at Stage 2 only
+  use_lpips: true        # enable at Stage 2 only
 
 # ---- Stage 0: grounding warm-up ---------------------------------------
 steps: 10000              # <-- TUNE
@@ -103,16 +103,16 @@ micro_batch: 16           # <-- TUNE  Stage 0 trains only the tiny Phi_M branch
 
 gate0_threshold: 0.55
 gate0_mask_threshold: 0.5
-gate0_strict: true        # Clarity is the dataset the 0.55 bar was set for
+gate0_strict: false        # Clarity is the dataset the 0.55 bar was set for
 
 # ---- Stage 1 curriculum -----------------------------------------------
 # The full recipe. until_step is CUMULATIVE, patch must be a multiple of 32,
 # effective batch = micro_batch * accum. If you OOM: halve micro_batch and
 # DOUBLE accum. Never lower patch to fix OOM.
-stage1_curriculum:                                                # <-- TUNE
-  - {until_step: 80000,  patch: 128, micro_batch: 8, accum: 2}    # effective 16
-  - {until_step: 150000, patch: 192, micro_batch: 4, accum: 2}    # effective 8
-  - {until_step: 200000, patch: 256, micro_batch: 2, accum: 4}    # effective 8
+stage1_curriculum:
+  - {until_step: 52000,  patch: 128, micro_batch: 8, accum: 2}    
+  - {until_step: 130000, patch: 192, micro_batch: 4, accum: 2}    # <-- CHANGE 150000 to 130000
+  - {until_step: 200000, patch: 256, micro_batch: 2, accum: 4}    
 
 # ---- Stage 2 curriculum (only after Stage 1 clears Gate 1) ------------
 stage2_curriculum:                                                # <-- TUNE

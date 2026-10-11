@@ -326,5 +326,8 @@ class Engine:
         self.model.load_state_dict(sd["model"])
         self.opt.load_state_dict(sd["opt"])
         self.ema.load_state_dict(sd["ema"])
-        self.scaler.load_state_dict(sd["scaler"])
+        if sd.get("scaler") and sd["scaler"]:
+            self.scaler.load_state_dict(sd["scaler"])
+        else:
+            print("Warning: GradScaler state missing from checkpoint. Re-initializing scaler.")
         self.step = sd["step"]

@@ -76,6 +76,7 @@ class LoGLoss(nn.Module):
         super().__init__()
         self.ksize, self.sigma, self.on_luma = ksize, sigma, on_luma
         self.char = CharbonnierLoss(eps)
+        # Create kernel on CPU, it will be moved dynamically in forward()
         lap = torch.tensor([[0.0, 1.0, 0.0],
                             [1.0, -4.0, 1.0],
                             [0.0, 1.0, 0.0]]).view(1, 1, 3, 3)
@@ -86,7 +87,8 @@ class LoGLoss(nn.Module):
             x = rgb_to_luma(x)
         x = gaussian_blur(x, self.ksize, self.sigma)
         c = x.shape[1]
-        w = self.lap.to(x.dtype).expand(c, 1, 3, 3)
+        # DYNAMIC DEVICE MATCHING: ensures weight is always on same device as input
+        w = self.lap.to(device=x.device, dtype=x.dtype).expand(c, 1, 3, 3)
         return F.conv2d(F.pad(x, (1, 1, 1, 1), mode="reflect"), w, groups=c)
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -189,7 +191,7 @@ class MSSSIMLoss(nn.Module):
             if i < max_lv - 1:
                 mcs.append(torch.relu(cs))
                 x, y = F.avg_pool2d(x, 2), F.avg_pool2d(y, 2)
-        w = self.w[:max_lv].to(pred.dtype)
+        w = self.w[:max_lv].to(pred.device, pred.dtype)
         w = w / w.sum()
         out = torch.relu(ssim) ** w[-1]
         for i, cs in enumerate(mcs):
@@ -254,10 +256,16 @@ class MaskLoss(nn.Module):
         self.dice_eps = dice_eps
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        pred = pred.clamp(1e-6, 1 - 1e-6)
-        bce = F.binary_cross_entropy(pred, target.clamp(0, 1))
-        return bce + (1.0 - soft_dice(pred, target, self.dice_eps))
-
+        # Disable autocast (AMP) for BCE to prevent fp16 instability crash
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float().clamp(1e-6, 1 - 1e-6)
+            target = target.float().clamp(0, 1)
+            
+            # Manual BCE is NaN-safe: it allows GradScaler to catch NaNs 
+            # and skip the batch, instead of throwing a CUDA device-side assert.
+            bce = - (target * torch.log(pred) + (1 - target) * torch.log(1 - pred)).mean()
+            dice = soft_dice(pred, target, self.dice_eps)
+        return bce + (1.0 - dice)
 
 __all__ = [
     "CharbonnierLoss", "LoGLoss", "FFTLoss", "MSSSIMLoss", "PearsonLoss",
